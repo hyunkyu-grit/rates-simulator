@@ -356,6 +356,7 @@ def build_chart_data(
     par_rates       = qe.parse_irs_curves(irs_curves or [])
     irs_fm_mtm      = np.zeros(sim_days + 1)   # 포트폴리오 합산 MTM 궤적
     irs_fm_carry    = np.zeros(sim_days + 1)   # FM 파생 일별 캐리 (리픽싱 비선형 포함)
+    irs_daily_scf   = np.zeros(sim_days + 1)   # 일별 리픽싱 정산 CF 합산 (scf_s)
     irs_shock_curve = (
         irs_shock_curve_prebuilt
         if irs_shock_curve_prebuilt is not None
@@ -403,6 +404,10 @@ def build_chart_data(
             irs_fm_carry += carry_arr
             # 정산 이벤트 수집 (scf_s 배열에서 0이 아닌 날 = 리픽싱 정산일)
             scf_arr = metrics.get("scf_s", [])
+            _scf_np = np.array(scf_arr, dtype=float)
+            _clip   = min(len(_scf_np), sim_days + 1)
+            if _clip > 0:
+                irs_daily_scf[:_clip] += _scf_np[:_clip]
             for day_idx, scf in enumerate(scf_arr):
                 if day_idx > 0 and abs(float(scf)) > 1:
                     event_date = (_base_dt + timedelta(days=day_idx)).isoformat() if _base_dt else None
@@ -443,7 +448,14 @@ def build_chart_data(
             _n: float(np.interp(_tau, _irs_sc_t, _irs_sc_bp)) / max(sim_days, 1)
             for _n, _tau in zip(_recon_names, _recon_tenors)
         }
-        _pnl = {_n: _pvbp[_n] * _daily_dbp[_n] for _n in _recon_names}
+        # P&L = -PVBP × Δbp  (KRD 규약: KRD = -(ΔNPV) → ΔNPV = -KRD × Δbp)
+        _pnl = {_n: -_pvbp[_n] * _daily_dbp[_n] for _n in _recon_names}
+        _total_est   = round(sum(_pnl.values()))
+        # 실제 일별 총 P&L 분해: totalActual = ΔNPV_s + scf_s = npvChange + settleCf
+        _settle      = round(float(irs_daily_scf[_rt]))
+        _total_act   = round(float(irs_fm_mtm[_rt] - irs_fm_mtm[_rt - 1]))
+        _npv_change  = _total_act - _settle   # 순수 NPV 변화 (금리 MTM + Theta)
+        _residual    = _npv_change - _total_est  # 잔차: Theta + 볼록성 + PVBP 근사오차
         irs_daily_recon.append({
             "date":         (base_date + timedelta(days=_rt)).isoformat(),
             "day":          _rt,
@@ -451,8 +463,11 @@ def build_chart_data(
             "cumulativeBp": {_n: round(float(np.interp(_tau, _irs_sc_t, _irs_sc_bp)) * _rt / max(sim_days, 1), 3) for _n, _tau in zip(_recon_names, _recon_tenors)},
             "dailyDbp":     {_n: round(_daily_dbp[_n], 4) for _n in _recon_names},
             "pnl":          {_n: round(_pnl[_n]) for _n in _recon_names},
-            "totalEstPnl":  round(sum(_pnl.values())),
-            "actualMtmPnl": round(float(irs_fm_mtm[_rt] - irs_fm_mtm[_rt - 1])),
+            "totalEstPnl":  _total_est,    # 추정: -PVBP × Δbp 합산
+            "totalActual":  _total_act,    # 실제: ΔNPV + 리픽싱 CF
+            "settleCf":     _settle,       # 리픽싱 정산 CF
+            "npvChange":    _npv_change,   # 순 NPV 변화 (= totalActual - settleCf)
+            "residual":     _residual,     # 잔차: Theta + 볼록성
         })
 
     # 커스텀 경로 사전 처리 (웨이포인트 기반 factor 보간)

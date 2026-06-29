@@ -808,14 +808,15 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
                               {TENORS.map(t => (
                                 <th key={t} className="text-right py-1 px-2 whitespace-nowrap">{t}</th>
                               ))}
-                              <th className="text-right py-1 px-2 whitespace-nowrap">추정합계</th>
-                              <th className="text-right py-1 px-2 whitespace-nowrap">실제MTM</th>
-                              <th className="text-right py-1 px-2 whitespace-nowrap">차이</th>
+                              <th className="text-right py-1 px-2 border-l border-gray-600 whitespace-nowrap">추정P&L</th>
+                              <th className="text-right py-1 px-2 whitespace-nowrap" title="totalActual - settleCf: 순수 NPV 변화 (금리MTM+Theta)">순NPV변화</th>
+                              <th className="text-right py-1 px-2 whitespace-nowrap" title="리픽싱 정산 현금흐름">리픽싱CF</th>
+                              <th className="text-right py-1 px-2 whitespace-nowrap" title="순NPV변화 - 추정P&L = Theta + 볼록성">잔차</th>
                             </tr>
                           </thead>
                           <tbody>
                             {irsRecon.map((row: any) => {
-                              const diff = row.actualMtmPnl - row.totalEstPnl;
+                              const residual = row.residual ?? (row.npvChange ?? 0) - (row.totalEstPnl ?? 0);
                               return (
                                 <tr key={row.day} className="border-b border-gray-800 hover:bg-gray-800/40">
                                   <td className="py-0.5 px-2 text-gray-300 sticky left-0 bg-gray-900 whitespace-nowrap">{row.date}</td>
@@ -825,14 +826,17 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
                                       {getCellVal(row, t)}
                                     </td>
                                   ))}
-                                  <td className={`py-0.5 px-2 text-right font-mono font-semibold ${row.totalEstPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                                    {fmtM(row.totalEstPnl)}
+                                  <td className={`py-0.5 px-2 text-right font-mono font-semibold border-l border-gray-700 ${(row.totalEstPnl ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                    {fmtM(row.totalEstPnl ?? 0)}
                                   </td>
-                                  <td className={`py-0.5 px-2 text-right font-mono font-semibold ${row.actualMtmPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                                    {fmtM(row.actualMtmPnl)}
+                                  <td className={`py-0.5 px-2 text-right font-mono ${(row.npvChange ?? 0) >= 0 ? 'text-green-300' : 'text-red-300'}`}>
+                                    {fmtM(row.npvChange ?? 0)}
                                   </td>
-                                  <td className={`py-0.5 px-2 text-right font-mono ${Math.abs(diff) < 10000 ? 'text-gray-500' : diff >= 0 ? 'text-yellow-400' : 'text-orange-400'}`}>
-                                    {fmtM(diff)}
+                                  <td className={`py-0.5 px-2 text-right font-mono ${(row.settleCf ?? 0) >= 0 ? 'text-blue-400' : 'text-orange-400'}`}>
+                                    {fmtM(row.settleCf ?? 0)}
+                                  </td>
+                                  <td className={`py-0.5 px-2 text-right font-mono text-xs ${Math.abs(residual) < 100000 ? 'text-gray-500' : residual >= 0 ? 'text-yellow-400' : 'text-orange-400'}`}>
+                                    {fmtM(residual)}
                                   </td>
                                 </tr>
                               );
