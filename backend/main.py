@@ -422,6 +422,39 @@ def build_chart_data(
             _tb.print_exc()
             raise ValueError(f"FM Engine Crash ({getattr(p, 'id', '')}): {e}") from e
 
+    # ── IRS 일별 손익 대사 (Daily P&L Reconciliation) ───────────────────────────
+    # krdMap(t=0) × 만기 에이징 스케일 → 일별 PVBP 합산
+    # 일일 Δbp = irs_shock_curve × 1/sim_days (linear ramp 고정)
+    _recon_names  = qe.KRD_NAMES
+    _recon_tenors = qe.KRD_TENORS
+    _pos_recon: list[tuple[float, dict]] = []
+    for _rp in irs_positions:
+        _rt0 = max(float(_rp.remainingDays or 0) / 365.0, 1.0 / 365.0)
+        _pos_recon.append((_rt0, dict(_rp.krdMap or {})))
+
+    irs_daily_recon: list[dict] = []
+    for _rt in range(1, sim_days + 1):
+        _pvbp: dict[str, float] = {_n: 0.0 for _n in _recon_names}
+        for _rt0, _rkmap in _pos_recon:
+            _rage = max(_rt0 - _rt / 365.0, 0.0) / _rt0 if _rt0 > 1e-9 else 0.0
+            for _n in _recon_names:
+                _pvbp[_n] += (_rkmap.get(_n, 0.0) or 0.0) * _rage
+        _daily_dbp = {
+            _n: float(np.interp(_tau, _irs_sc_t, _irs_sc_bp)) / max(sim_days, 1)
+            for _n, _tau in zip(_recon_names, _recon_tenors)
+        }
+        _pnl = {_n: _pvbp[_n] * _daily_dbp[_n] for _n in _recon_names}
+        irs_daily_recon.append({
+            "date":         (base_date + timedelta(days=_rt)).isoformat(),
+            "day":          _rt,
+            "pvbp":         {_n: round(_pvbp[_n]) for _n in _recon_names},
+            "cumulativeBp": {_n: round(float(np.interp(_tau, _irs_sc_t, _irs_sc_bp)) * _rt / max(sim_days, 1), 3) for _n, _tau in zip(_recon_names, _recon_tenors)},
+            "dailyDbp":     {_n: round(_daily_dbp[_n], 4) for _n in _recon_names},
+            "pnl":          {_n: round(_pnl[_n]) for _n in _recon_names},
+            "totalEstPnl":  round(sum(_pnl.values())),
+            "actualMtmPnl": round(float(irs_fm_mtm[_rt] - irs_fm_mtm[_rt - 1])),
+        })
+
     # 커스텀 경로 사전 처리 (웨이포인트 기반 factor 보간)
     _sorted_cp = sorted(
         [{"day": int(p.get("day", 0)), "bp": float(p.get("bp", 0))} for p in (custom_path or [])],
@@ -545,6 +578,7 @@ def build_chart_data(
                         t_next_payment         = _t_nxt_t,
                         current_float_rate_pct = _p.currentFloatRate or 0.0,
                         sector                 = _p.sector or "IRS",
+                        sim_date               = current_date,
                     )
                 except Exception:
                     _krd = _p.krdMap or {}
@@ -622,7 +656,7 @@ def build_chart_data(
         "breakEvenDay": break_even_day,
     }
 
-    return chart_data, summary, irs_settlement_events
+    return chart_data, summary, irs_settlement_events, irs_daily_recon
 
 
 def build_pvbp_sensitivity(positions: list[FrontendPosition]) -> list[dict]:
@@ -770,6 +804,7 @@ def enrich_irs_pvbp(
             t_next_payment     = t_next,
             current_float_rate_pct = p.currentFloatRate or 0.0,
             sector             = p.sector or "IRS",
+            sim_date           = date.fromisoformat(str(base_date_str)[:10]),
         )
         theta = qe.compute_irs_theta(
             par_rates          = par_rates,
@@ -818,7 +853,7 @@ def simulate(req: SimulateRequest):
 
     funding_events = req.fundingEvents or (req.shockCurves.fundingEvents if req.shockCurves else [])
 
-    chart_data, summary, irs_settlement_events = build_chart_data(
+    chart_data, summary, irs_settlement_events, irs_daily_recon = build_chart_data(
         positions=positions,
         shock_curves=req.shockCurves,
         funding_rate=req.fundingRate,
@@ -843,7 +878,8 @@ def simulate(req: SimulateRequest):
         "summary": summary,
         "pvbpSensitivity": pvbp_sensitivity,
         "bookDailyPnLs": book_daily_pnls,
-        "irsSettlementEvents": irs_settlement_events,
+        "irsSettlementEvents":    irs_settlement_events,
+        "irsDailyReconciliation": irs_daily_recon,
     }
 
 

@@ -403,6 +403,7 @@ def compute_irs_krd_map(
     sector: str,
     fixed_freq: float = 0.25,
     float_freq: float = 0.25,
+    sim_date: Optional[_date] = None,
 ) -> dict[str, float]:
     """
     각 KRD 테너 노드: 해당 par rate +1bp 이동 → ΔNPV (재부트스트래핑 후 재평가)
@@ -425,7 +426,7 @@ def compute_irs_krd_map(
     npv_base = compute_irs_npv(
         notional, fixed_rate_pct, direction, t_maturity,
         t_next_payment, current_float_rate_pct, sector, zc_base,
-        fixed_freq, float_freq,
+        fixed_freq, float_freq, sim_date=sim_date,
     )
 
     par_arr = sorted(par_anchored, key=lambda x: x[0])
@@ -452,7 +453,7 @@ def compute_irs_krd_map(
         npv_s   = compute_irs_npv(
             notional, fixed_rate_pct, direction, t_maturity,
             t_next_payment, current_float_rate_pct, sector, zc_s,
-            fixed_freq, float_freq,
+            fixed_freq, float_freq, sim_date=sim_date,
         )
         krd[name] = -(npv_s - npv_base)  # DV01 관행
 

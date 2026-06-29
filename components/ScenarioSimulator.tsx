@@ -84,6 +84,9 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
   const [summary, setSummary] = useState({ finalMTM: 0, finalCarry: 0, finalSwap: 0, finalTotal: 0, breakEvenDay: -1 });
   const [irsEvents, setIrsEvents] = useState<any[]>([]);
   const [showIrsEvents, setShowIrsEvents] = useState(false);
+  const [irsRecon, setIrsRecon] = useState<any[]>([]);
+  const [showIrsRecon, setShowIrsRecon] = useState(false);
+  const [irsReconView, setIrsReconView] = useState<'pnl' | 'pvbp' | 'cbp'>('pnl');
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const [chartContainerWidth, setChartContainerWidth] = useState(0);
 
@@ -201,6 +204,7 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
       setChartData(result.chartData ?? []);
       if (result.summary) setSummary(result.summary);
       if (result.irsSettlementEvents) setIrsEvents(result.irsSettlementEvents);
+      if (result.irsDailyReconciliation) setIrsRecon(result.irsDailyReconciliation);
       if (onMetricsUpdate) onMetricsUpdate(result.pvbpSensitivity ?? [], result.bookDailyPnLs ?? []);
       setIsSimulated(true);
     } catch (err) {
@@ -746,6 +750,101 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
                 )}
               </div>
             )}
+
+            {/* IRS 일별 손익 대사 테이블 */}
+            {irsRecon.length > 0 && (() => {
+              const TENORS = ["1D","3M","6M","9M","1Y","1.5Y","2Y","3Y","4Y","5Y","7Y","10Y"];
+              const fmtM = (v: number) => {
+                const m = Math.round(v / 1000) / 10;
+                return (m >= 0 ? '+' : '') + m.toFixed(1);
+              };
+              const fmtBp2 = (v: number) => (v >= 0 ? '+' : '') + v.toFixed(3);
+              const getCellVal = (row: any, tenor: string): string => {
+                if (irsReconView === 'pnl')  return fmtM(row.pnl?.[tenor] ?? 0);
+                if (irsReconView === 'pvbp') return fmtM(row.pvbp?.[tenor] ?? 0);
+                return fmtBp2(row.cumulativeBp?.[tenor] ?? 0);
+              };
+              const getCellColor = (row: any, tenor: string): string => {
+                const v = irsReconView === 'cbp'
+                  ? (row.cumulativeBp?.[tenor] ?? 0)
+                  : irsReconView === 'pvbp' ? (row.pvbp?.[tenor] ?? 0) : (row.pnl?.[tenor] ?? 0);
+                return v > 0 ? 'text-green-400' : v < 0 ? 'text-red-400' : 'text-gray-500';
+              };
+              const firstRow = irsRecon[0];
+              return (
+                <div className="bg-gray-900/70 border border-indigo-800/40 rounded-lg p-3 mb-3">
+                  <button
+                    onClick={() => setShowIrsRecon(v => !v)}
+                    className="flex items-center justify-between w-full"
+                  >
+                    <span className="text-xs font-semibold text-indigo-300">
+                      IRS 일별 손익 대사 ({irsRecon.length}일)
+                    </span>
+                    <span className="text-xs text-gray-500">{showIrsRecon ? '▲ 접기' : '▼ 펼치기'}</span>
+                  </button>
+                  {showIrsRecon && (
+                    <div className="mt-2">
+                      {/* 뷰 토글 */}
+                      <div className="flex gap-1 mb-2">
+                        {(['pnl','pvbp','cbp'] as const).map(v => (
+                          <button
+                            key={v}
+                            onClick={() => setIrsReconView(v)}
+                            className={`px-2 py-0.5 text-xs rounded ${irsReconView === v ? 'bg-indigo-600 text-white' : 'bg-gray-700 text-gray-400'}`}
+                          >
+                            {v === 'pnl' ? '손익(만)' : v === 'pvbp' ? 'PVBP(만)' : '누적Δbp'}
+                          </button>
+                        ))}
+                        <span className="text-xs text-gray-500 ml-2 self-center">
+                          일 Δbp: {TENORS.map(t => `${t}=${fmtBp2(firstRow?.dailyDbp?.[t] ?? 0)}`).join(' | ')}
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="text-xs border-collapse">
+                          <thead>
+                            <tr className="text-gray-400 border-b border-gray-700 bg-gray-800/60">
+                              <th className="text-left py-1 px-2 sticky left-0 bg-gray-800 z-10 whitespace-nowrap">날짜</th>
+                              <th className="text-right py-1 px-2 whitespace-nowrap">D+</th>
+                              {TENORS.map(t => (
+                                <th key={t} className="text-right py-1 px-2 whitespace-nowrap">{t}</th>
+                              ))}
+                              <th className="text-right py-1 px-2 whitespace-nowrap">추정합계</th>
+                              <th className="text-right py-1 px-2 whitespace-nowrap">실제MTM</th>
+                              <th className="text-right py-1 px-2 whitespace-nowrap">차이</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {irsRecon.map((row: any) => {
+                              const diff = row.actualMtmPnl - row.totalEstPnl;
+                              return (
+                                <tr key={row.day} className="border-b border-gray-800 hover:bg-gray-800/40">
+                                  <td className="py-0.5 px-2 text-gray-300 sticky left-0 bg-gray-900 whitespace-nowrap">{row.date}</td>
+                                  <td className="py-0.5 px-2 text-right text-gray-500">D+{row.day}</td>
+                                  {TENORS.map(t => (
+                                    <td key={t} className={`py-0.5 px-2 text-right font-mono ${getCellColor(row, t)}`}>
+                                      {getCellVal(row, t)}
+                                    </td>
+                                  ))}
+                                  <td className={`py-0.5 px-2 text-right font-mono font-semibold ${row.totalEstPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                    {fmtM(row.totalEstPnl)}
+                                  </td>
+                                  <td className={`py-0.5 px-2 text-right font-mono font-semibold ${row.actualMtmPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                    {fmtM(row.actualMtmPnl)}
+                                  </td>
+                                  <td className={`py-0.5 px-2 text-right font-mono ${Math.abs(diff) < 10000 ? 'text-gray-500' : diff >= 0 ? 'text-yellow-400' : 'text-orange-400'}`}>
+                                    {fmtM(diff)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div ref={chartContainerRef} className="flex-1 w-full min-h-[300px]">
               {chartContainerWidth > 0 && <ResponsiveContainer width="100%" height="100%">
