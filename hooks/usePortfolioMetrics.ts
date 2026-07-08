@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Position, PVBPSensitivity, BookDailyPnL, PositionSummary, ScenarioPnL, ShockCurves } from '@/types/portfolio';
 
 export const usePortfolioMetrics = (
@@ -6,11 +6,14 @@ export const usePortfolioMetrics = (
   shockCurves: ShockCurves | null,
   fundingRate: number,
   baseDate: string,
-  irsParRates: { t: number; rate: number }[] = []
+  irsParRates: { t: number; rate: number; maturityDate?: string }[] = []
 ) => {
   const [pvbpSensitivity, setPvbpSensitivity] = useState<PVBPSensitivity[]>([]);
   const [bookDailyPnLs, setBookDailyPnLs] = useState<BookDailyPnL[]>([]);
   const [positionSummaries, setPositionSummaries] = useState<PositionSummary[]>([]);
+  // 요청 경쟁 상태(race condition) 방지: 나중에 보낸 요청보다 먼저 보낸 요청의 응답이
+  // 늦게 도착하는 경우, 오래된 응답이 최신 상태를 덮어쓰지 않도록 순번으로 무시 처리
+  const latestRequestId = useRef(0);
 
   // 북별 요약 — positions에서 직접 계산 (백엔드 불필요)
   useEffect(() => {
@@ -82,6 +85,8 @@ export const usePortfolioMetrics = (
   }, [positions]);
 
   const fetchBaseMetrics = useCallback(async () => {
+    const requestId = ++latestRequestId.current;
+
     if (!positions || positions.length === 0) {
       setPvbpSensitivity([]);
       setBookDailyPnLs([]);
@@ -114,6 +119,9 @@ export const usePortfolioMetrics = (
       });
       if (!res.ok) return;
       const result = await res.json();
+      // 이 응답을 기다리는 동안 더 최신 요청이 이미 나갔다면(latestRequestId 증가),
+      // 이 응답은 폐기 — 오래된 데이터가 새 상태를 덮어쓰는 것을 방지
+      if (requestId !== latestRequestId.current) return;
       setPvbpSensitivity(result.pvbpSensitivity ?? []);
       setBookDailyPnLs(result.bookDailyPnLs ?? []);
     } catch {

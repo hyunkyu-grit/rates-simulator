@@ -18,7 +18,7 @@ export default function PVBPTable({ data }: PVBPTableProps) {
           <thead>
             <tr className="border-b border-gray-700">
               <th className="text-left py-1 px-2 text-gray-400 sticky left-0 bg-gray-800 border-r border-gray-700 w-max whitespace-nowrap text-xs">섹터</th>
-              {['1D', '3M', '6M', '9M', '1Y', '1.5Y', '2Y', '3Y', '4Y', '5Y', '7Y', '10Y', '30Y', '합계'].map(tenor => (
+              {['1D', '3M', '6M', '9M', '1Y', '1.5Y', '2Y', '3Y', '4Y', '5Y', '6Y', '7Y', '8Y', '9Y', '10Y', '30Y', '합계'].map(tenor => (
                 <th key={tenor} className={`text-center py-1 px-2 text-gray-400 whitespace-nowrap border-r font-bold text-xs ${tenor === '합계' ? 'bg-indigo-100 text-indigo-900 border-indigo-600' : 'border-gray-700'}`}>{tenor}</th>
               ))}
             </tr>
@@ -29,7 +29,7 @@ export default function PVBPTable({ data }: PVBPTableProps) {
               return (
                 <tr key={sector.sector} className="border-b border-gray-700 hover:bg-gray-700 even:bg-gray-750/30">
                   <td className={`py-1 px-2 font-medium sticky left-0 border-r whitespace-nowrap text-xs ${isTotalRow ? 'bg-indigo-100 text-indigo-900 font-extrabold' : 'bg-gray-800'}`}>{sector.sector}</td>
-                  {['1D', '3M', '6M', '9M', '1Y', '1.5Y', '2Y', '3Y', '4Y', '5Y', '7Y', '10Y', '30Y', '합계'].map(tenor => {
+                  {['1D', '3M', '6M', '9M', '1Y', '1.5Y', '2Y', '3Y', '4Y', '5Y', '6Y', '7Y', '8Y', '9Y', '10Y', '30Y', '합계'].map(tenor => {
                     const value = Number(sector.tenors[tenor]) || 0;
                     const isTotalColumn = tenor === '합계';
                     const isGrandTotalCell = isTotalRow && isTotalColumn;

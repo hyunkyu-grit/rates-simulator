@@ -7,6 +7,11 @@ import os
 import numpy as np
 import pandas as pd
 import quant_engine as qe
+try:
+    import holidays as _hols_lib
+    _KR_HOLIDAYS = _hols_lib.KR(years=range(2020, 2035))
+except ImportError:
+    _KR_HOLIDAYS = set()
 
 app = FastAPI()
 
@@ -78,6 +83,7 @@ class FrontendPosition(BaseModel):
     direction: float = 1.0          # IRS: +1=receive-fixed, -1=pay-fixed / Bond: +1=long
     currentFloatRate: float = 0.0   # IRS 현재 구간 변동금리 (% 단위, e.g. 2.81)
     nextFixingDate: str | None = None   # IRS 다음 변동금리 픽싱/지급일 (ISO date string)
+    startDate: str | None = None        # IRS 계약 시작일 (ISDA Forward Schedule 생성용)
 
 
 class FrontendShockCurves(BaseModel):
@@ -97,7 +103,8 @@ class SimulateRequest(BaseModel):
     shockMode: str = "parallel"         # 'parallel' | 'matrix'
     baseShockBp: float = 50.0
     baseDate: str = "2026-01-01"
-    irsCurves: list[dict] = []          # [{t: float, rate: float}, ...] IRS Par Rate (decimal)
+    irsCurves: list[dict] = []          # [{t: float, rate: float, maturityDate?: str}, ...] IRS Par Rate (decimal)
+                                         # maturityDate(ISO, 실제 달력 만기일)가 있으면 t 대신 우선 사용
     customPath: list[dict] = []         # [{day: int, bp: float}, ...] 웨이포인트 기반 커스텀 경로
 
 
@@ -266,6 +273,7 @@ def calculate_daily_carry(
     multiplier: float,
     t: int,
     current_date: date | None = None,
+    dt_cal: int = 1,
 ) -> float:
     total = 0.0
     for p in positions:
@@ -275,7 +283,7 @@ def calculate_daily_carry(
         matured = (current_date and _is_matured(p, current_date)) or (initial_remaining > 0 and t >= initial_remaining)
         if matured:
             # 조달의 연속성: 만기 후에도 Notional에 대한 Funding Cost 유지
-            total -= (p.notional or 0.0) * active_funding_rate / 365.0
+            total -= (p.notional or 0.0) * active_funding_rate * dt_cal / 365.0
         else:
             shock_bp   = get_position_shock_bp(p, shock_mode, shock_type, base_shock_bp, shock_curves, multiplier, t)
             eval_amt   = p.evaluationAmount or 0.0
@@ -283,7 +291,7 @@ def calculate_daily_carry(
             # 조달금리(active_funding_rate)는 금통위 이벤트 시 BOK bp만큼 이미 상승 반영됨
             # → 두 효과가 서로 상쇄되어 순 carry 변화는 (금리경로 - BOK 인상) 차이만큼
             carry_rate = (p.mtmYield or 0.0) + shock_bp / 100.0
-            total += (eval_amt * (carry_rate / 100.0)) / 365.0 - (eval_amt * active_funding_rate) / 365.0
+            total += (eval_amt * (carry_rate / 100.0)) * dt_cal / 365.0 - (eval_amt * active_funding_rate) * dt_cal / 365.0
     return total
 
 
@@ -296,6 +304,44 @@ def calc_dynamic_funding_rate(base_rate: float, funding_events: list[dict], curr
         except Exception:
             pass
     return total
+
+
+def next_kr_business_day(d: date) -> date:
+    """d의 다음 한국 영업일(주말+공휴일 제외) — '결제일(T+1)' 계산용."""
+    try:
+        kr_hols = _hols_lib.KR(years=range(d.year, d.year + 2))
+    except Exception:
+        kr_hols = _KR_HOLIDAYS
+    nd = d + timedelta(days=1)
+    while nd.weekday() >= 5 or nd in kr_hols:
+        nd += timedelta(days=1)
+    return nd
+
+
+def build_bizday_schedule(
+    base_date: date,
+    sim_days: int,
+) -> list[tuple[date, int, int]]:
+    """한국 영업일(주말+공휴일 제외) 스케줄.
+    Returns [(val_date, cal_day, dt_cal), ...]
+      val_date : 영업일 날짜
+      cal_day  : base_date 기준 누적 캘린더 일수 (충격 factor 인덱스용)
+      dt_cal   : 직전 영업일 대비 경과 캘린더 일수 (월요일=3, 연휴 후=N, 기타=1)
+    """
+    needed_years = range(base_date.year, (base_date + timedelta(days=sim_days)).year + 2)
+    try:
+        kr_hols = _hols_lib.KR(years=needed_years)
+    except Exception:
+        kr_hols = _KR_HOLIDAYS
+    schedule: list[tuple[date, int, int]] = []
+    prev_cal = 0
+    for cal_day in range(1, sim_days + 1):
+        d = base_date + timedelta(days=cal_day)
+        if d.weekday() >= 5 or d in kr_hols:
+            continue
+        schedule.append((d, cal_day, cal_day - prev_cal))
+        prev_cal = cal_day
+    return schedule
 
 
 # ── 4가지 결과 산출 함수 ──────────────────────────────────────────────────────
@@ -353,7 +399,7 @@ def build_chart_data(
     irs_positions  = [p for p in positions if p.bondType == "swap"]
 
     # ── IRS FM(Full Revaluation) 경로 사전 계산 ─────────────────────────────
-    par_rates       = qe.parse_irs_curves(irs_curves or [])
+    par_rates       = qe.parse_irs_curves(irs_curves or [], base_date=base_date)
     irs_fm_mtm      = np.zeros(sim_days + 1)   # 포트폴리오 합산 MTM 궤적
     irs_fm_carry    = np.zeros(sim_days + 1)   # FM 파생 일별 캐리 (리픽싱 비선형 포함)
     irs_daily_scf   = np.zeros(sim_days + 1)   # 일별 리픽싱 정산 CF 합산 (scf_s)
@@ -399,6 +445,8 @@ def build_chart_data(
                 days_to_simulate       = sim_days,
                 shock_type             = shock_type,
                 base_date_str          = base_date_str,
+                start_date_str         = str(p.startDate)[:10] if p.startDate else "",
+                funding_events         = funding_events,
             )
             irs_fm_mtm   += mtm_arr
             irs_fm_carry += carry_arr
@@ -408,6 +456,7 @@ def build_chart_data(
             _clip   = min(len(_scf_np), sim_days + 1)
             if _clip > 0:
                 irs_daily_scf[:_clip] += _scf_np[:_clip]
+
             for day_idx, scf in enumerate(scf_arr):
                 if day_idx > 0 and abs(float(scf)) > 1:
                     event_date = (_base_dt + timedelta(days=day_idx)).isoformat() if _base_dt else None
@@ -427,48 +476,142 @@ def build_chart_data(
             _tb.print_exc()
             raise ValueError(f"FM Engine Crash ({getattr(p, 'id', '')}): {e}") from e
 
-    # ── IRS 일별 손익 대사 (Daily P&L Reconciliation) ───────────────────────────
-    # krdMap(t=0) × 만기 에이징 스케일 → 일별 PVBP 합산
-    # 일일 Δbp = irs_shock_curve × 1/sim_days (linear ramp 고정)
+    # ── IRS 일별 손익 대사 — 정확한 일별 KRD 재계산 ────────────────────────────
+    # 전략: 선형 에이징(_rage) 완전 폐기 → IRS_Trade 기반 실시간 KRD
+    # 최적화: 일당 12개 범프 커브 1회 빌드 + 배치 DF LUT → 종목별 순수 NPV 차분만 수행
     _recon_names  = qe.KRD_NAMES
     _recon_tenors = qe.KRD_TENORS
-    _pos_recon: list[tuple[float, dict]] = []
+
+    # ── BOK 이벤트 목록 (계단식 충격 모델에 사용) ───────────────────────────────
+    # 1D/3M: BOK 이벤트 누적 bp (계단식)
+    # 3M~6M: BOK ↔ IRS ramp 선형 보간
+    # 6M+:   IRS shock_curve × 누적 factor (기존 ramp/step)
+    try:
+        _bok_evts_r = sorted(
+            [{"day": (date.fromisoformat(ev["date"]) - base_date).days,
+              "bp":  float(ev.get("shiftBp", 0))}
+             for ev in (funding_events or [])
+             if ev.get("date") and 0 <= (date.fromisoformat(ev["date"]) - base_date).days <= sim_days],
+            key=lambda x: x["day"],
+        )
+    except Exception:
+        _bok_evts_r = []
+
+    def _cum_bok_r(day: int) -> float:
+        """BOK 이벤트 누적 bp (day 이하 이벤트 합산, 계단식)."""
+        return sum(e["bp"] for e in _bok_evts_r if e["day"] <= day)
+
+    def _cum_shock_r(tau: float, day: int) -> float:
+        """테너별 누적 충격 bp (계단식 1D/3M → 선형 소멸 at 1Y → ramp 1Y+)."""
+        _fac = (day / max(sim_days, 1)) if shock_type == "ramp" else (1.0 if day > 0 else 0.0)
+        _ramp_bp = float(np.interp(tau, _irs_sc_t, _irs_sc_bp)) * _fac
+        if not _bok_evts_r:
+            return _ramp_bp
+        _bok_bp = _cum_bok_r(day)
+        if tau <= 0.25:          # 1D, 3M: BOK 계단식 100% 직결
+            return _bok_bp
+        elif tau < 1.0:          # 3M~1Y: BOK 선형 소멸 (6M≈67%, 9M≈33%)
+            w = (tau - 0.25) / 0.75
+            return _bok_bp * (1.0 - w) + _ramp_bp * w
+        else:                    # 1Y+: IRS shock_curve ramp만 적용
+            return _ramp_bp
+
+    # ── 포지션별 IRS_Trade 사전 빌드 (불변 스케줄, 루프 밖) ─────────────────
+    _pos_trades: list[tuple] = []   # (IRS_Trade | None, float_rate_pct)
     for _rp in irs_positions:
         _rt0 = max(float(_rp.remainingDays or 0) / 365.0, 1.0 / 365.0)
-        _pos_recon.append((_rt0, dict(_rp.krdMap or {})))
+        _flt_r = float(_rp.currentFloatRate or 0.0)
+        _fr_r  = float(_rp.couponRate or 0.0)
+        _dir_r = int(_rp.direction or 1)
+        _N_r   = float(_rp.notional or 0.0)
+        _sec_r = _rp.sector or "IRS"
+
+        if _rp.nextFixingDate:
+            try:
+                _nfd_r  = date.fromisoformat(str(_rp.nextFixingDate)[:10])
+                _ref_r  = date.fromisoformat(base_date_str[:10])
+                _t_nxt_r = max((_nfd_r - _ref_r).days, 1) / 365.0
+            except Exception:
+                _t_nxt_r = 0.25
+        else:
+            _t_nxt_r = _rt0 * 0.1 if _rt0 < 0.25 else 0.25
+        _t_nxt_r = max(min(_t_nxt_r, _rt0), 1.0 / 365.0)
+
+        _mat_dt_r = qe._modfol_bd(base_date + timedelta(days=round(_rt0 * 365)))
+        _freq_m_r = 3   # quarterly (float_freq=0.25)
+        _start_dt_r = None
+        _sdate_str  = str(_rp.startDate)[:10] if _rp.startDate else ""
+        if _sdate_str:
+            try:
+                _start_dt_r = date.fromisoformat(_sdate_str)
+            except Exception:
+                pass
+        if _start_dt_r is None:
+            _nxt_raw_r  = base_date + timedelta(days=max(round(_t_nxt_r * 365), 1))
+            _nxt_adj_r  = qe._next_business_day(_nxt_raw_r)
+            _start_dt_r = qe._modfol_bd(qe._subtract_months(_nxt_adj_r, _freq_m_r))
+
+        if _mat_dt_r > _start_dt_r:
+            _trade_r = qe.IRS_Trade(_start_dt_r, _mat_dt_r, _fr_r, _dir_r, _N_r, sector=_sec_r)
+        else:
+            _trade_r = None
+        _pos_trades.append((_trade_r, _flt_r))
+
+    # ── 일별 루프: 기준 커브 + 12 범프 커브 빌드 후 포트폴리오 KRD 합산 ────
+    _flts_r    = [flt for (_, flt) in _pos_trades if flt > 0]
+    _avg_flt0  = float(np.mean(_flts_r)) / 100.0 if _flts_r else 0.03   # Day 0 기준 float (소수)
+
+    # 영업일 스케줄 (한국 공휴일+주말 제외) — recon/메인 시뮬 루프 공용
+    _bizday_schedule = build_bizday_schedule(base_date, sim_days)
 
     irs_daily_recon: list[dict] = []
-    for _rt in range(1, sim_days + 1):
-        _pvbp: dict[str, float] = {_n: 0.0 for _n in _recon_names}
-        for _rt0, _rkmap in _pos_recon:
-            _rage = max(_rt0 - _rt / 365.0, 0.0) / _rt0 if _rt0 > 1e-9 else 0.0
-            for _n in _recon_names:
-                _pvbp[_n] += (_rkmap.get(_n, 0.0) or 0.0) * _rage
-        _daily_dbp = {
-            _n: float(np.interp(_tau, _irs_sc_t, _irs_sc_bp)) / max(sim_days, 1)
-            for _n, _tau in zip(_recon_names, _recon_tenors)
-        }
-        # P&L = -PVBP × Δbp  (KRD 규약: KRD = -(ΔNPV) → ΔNPV = -KRD × Δbp)
-        _pnl = {_n: -_pvbp[_n] * _daily_dbp[_n] for _n in _recon_names}
-        _total_est   = round(sum(_pnl.values()))
-        # 실제 일별 총 P&L 분해: totalActual = ΔNPV_s + scf_s = npvChange + settleCf
-        _settle      = round(float(irs_daily_scf[_rt]))
-        _total_act   = round(float(irs_fm_mtm[_rt] - irs_fm_mtm[_rt - 1]))
-        _npv_change  = _total_act - _settle   # 순수 NPV 변화 (금리 MTM + Theta)
-        _residual    = _npv_change - _total_est  # 잔차: Theta + 볼록성 + PVBP 근사오차
+    _prev_cal_r = 0
+    for _val_date_r, _cal_day, _dt_cal in _bizday_schedule:
+        # ── 테너별 누적 충격 bp 계산 (계단식 1D/3M + ramp 6M+) ─────────────
+        _cum_r    = {_n: _cum_shock_r(_tau, _cal_day)    for _n, _tau in zip(_recon_names, _recon_tenors)}
+        _cum_prev = {_n: _cum_shock_r(_tau, _prev_cal_r) for _n, _tau in zip(_recon_names, _recon_tenors)}
+        _daily_dbp_r = {_n: _cum_r[_n] - _cum_prev[_n] for _n in _recon_names}
+
+        # ── par 커브 구성: 6M+ ramp + 1D/3M BOK 계단 앙커 ──────────────────
+        # 6M+ par 노드는 ramp 충격 그대로 적용
+        _cum_bok_rt = _cum_bok_r(_cal_day)
+        _par_day_r: list[tuple[float, float]] = [
+            (t_p, r_p + float(np.interp(t_p, _irs_sc_t, _irs_sc_bp))
+             * ((_cal_day / max(sim_days, 1)) if shock_type == "ramp" else (1.0 if _cal_day > 0 else 0.0))
+             * 1e-4)
+            for t_p, r_p in par_rates
+        ]
+        # 1D/3M 앙커: 기본 float rate + BOK 누적 bp 반영 (계단식)
+        _avg_flt_r_shocked = _avg_flt0 + _cum_bok_rt * 1e-4
+        _par_anch_r = qe._inject_short_anchors(_par_day_r, _avg_flt_r_shocked)
+
+        # 기준 + KRD_TENORS 범프 커브 (일당 1회 빌드)
+        _zc_base_r   = qe.bootstrap_zero_curve(_par_anch_r)
+        _zc_bumped_r = qe.build_bumped_curves(_par_anch_r)
+
+        # 포트폴리오 KRD (배치 DF LUT 최적화)
+        _pvbp_r = qe.portfolio_krd_day(_pos_trades, _val_date_r, _zc_base_r, _zc_bumped_r)
+
+        _pnl_r       = {_n: -_pvbp_r[_n] * _daily_dbp_r[_n] for _n in _recon_names}
+        _total_est   = round(sum(_pnl_r.values()))
+        _settle      = round(float(np.sum(irs_daily_scf[_prev_cal_r + 1:_cal_day + 1])))
+        _total_act   = round(float(irs_fm_mtm[_cal_day] - irs_fm_mtm[_prev_cal_r]))
+        _npv_change  = _total_act - _settle
+        _residual    = _total_act - _total_est     # 잔차: 실제P&L − 추정P&L (양수=모델 과소추정)
         irs_daily_recon.append({
-            "date":         (base_date + timedelta(days=_rt)).isoformat(),
-            "day":          _rt,
-            "pvbp":         {_n: round(_pvbp[_n]) for _n in _recon_names},
-            "cumulativeBp": {_n: round(float(np.interp(_tau, _irs_sc_t, _irs_sc_bp)) * _rt / max(sim_days, 1), 3) for _n, _tau in zip(_recon_names, _recon_tenors)},
-            "dailyDbp":     {_n: round(_daily_dbp[_n], 4) for _n in _recon_names},
-            "pnl":          {_n: round(_pnl[_n]) for _n in _recon_names},
-            "totalEstPnl":  _total_est,    # 추정: -PVBP × Δbp 합산
-            "totalActual":  _total_act,    # 실제: ΔNPV + 리픽싱 CF
-            "settleCf":     _settle,       # 리픽싱 정산 CF
-            "npvChange":    _npv_change,   # 순 NPV 변화 (= totalActual - settleCf)
-            "residual":     _residual,     # 잔차: Theta + 볼록성
+            "date":         _val_date_r.isoformat(),
+            "day":          _cal_day,
+            "pvbp":         {_n: round(_pvbp_r[_n]) for _n in _recon_names},
+            "cumulativeBp": {_n: round(_cum_r[_n], 3) for _n in _recon_names},
+            "dailyDbp":     {_n: round(_daily_dbp_r[_n], 4) for _n in _recon_names},
+            "pnl":          {_n: round(_pnl_r[_n]) for _n in _recon_names},
+            "totalEstPnl":  _total_est,
+            "totalActual":  _total_act,
+            "settleCf":     _settle,
+            "npvChange":    _npv_change,
+            "residual":     _residual,
         })
+        _prev_cal_r = _cal_day
 
     # 커스텀 경로 사전 처리 (웨이포인트 기반 factor 보간)
     _sorted_cp = sorted(
@@ -523,8 +666,13 @@ def build_chart_data(
         if r < 1.0:  return "blend"
         return "long"
 
-    for t in range(sim_days + 1):
-        current_date = base_date + timedelta(days=t)
+    # Day 0 초기 항목 (모든 P&L = 0)
+    chart_data.append({"day": 0, "mtmPnL": 0, "cumulativeCarry": 0, "swapPnL": 0, "totalPnL": 0})
+
+    prev_cal        = 0
+    prev_short_mult = _short_factor(0)
+    for current_date, cal_day, dt_cal in _bizday_schedule:
+        t = cal_day
         multiplier = _factor(t)
         short_mult  = _short_factor(t)
         active_rate = calc_dynamic_funding_rate(funding_rate, funding_events, current_date)
@@ -533,18 +681,18 @@ def build_chart_data(
         bond_mtm  = calculate_daily_mtm(bond_positions, shock_mode, shock_type, base_shock_bp, shock_curves, multiplier, t, current_date, short_mult)
         irs_mtm_t = float(irs_fm_mtm[t])
 
-        # BOK 이벤트 당일: 구간별(3M미만/3M~1Y/1Y이상) MTM 변화 분해 (검증용)
+        # BOK 이벤트 당일/영업일: 구간별(3M미만/3M~1Y/1Y이상) MTM 변화 분해 (검증용)
         bok_breakdown = None
-        if _short_evts and t > 0 and short_mult != _short_factor(t - 1):
-            prev_mult_bd = _factor(t - 1)
-            prev_sf_bd   = _short_factor(t - 1)
-            prev_date_bd = current_date - timedelta(days=1)
+        if _short_evts and short_mult != prev_short_mult:
+            prev_mult_bd = _factor(prev_cal)
+            prev_sf_bd   = _short_factor(prev_cal)
+            prev_date_bd = base_date + timedelta(days=prev_cal)
             bd: dict[str, object] = {}
             for zone_name in ("short", "blend", "long"):
-                z_cur  = [p for p in bond_positions if p.bondType != "swap" and _get_bond_zone(p, t)     == zone_name]
-                z_prev = [p for p in bond_positions if p.bondType != "swap" and _get_bond_zone(p, t - 1) == zone_name]
-                cur_m  = calculate_daily_mtm(z_cur,  shock_mode, shock_type, base_shock_bp, shock_curves, multiplier,    t,     current_date, short_mult)  if z_cur  else 0.0
-                prev_m = calculate_daily_mtm(z_prev, shock_mode, shock_type, base_shock_bp, shock_curves, prev_mult_bd, t - 1, prev_date_bd, prev_sf_bd) if z_prev else 0.0
+                z_cur  = [p for p in bond_positions if p.bondType != "swap" and _get_bond_zone(p, t)       == zone_name]
+                z_prev = [p for p in bond_positions if p.bondType != "swap" and _get_bond_zone(p, prev_cal) == zone_name]
+                cur_m  = calculate_daily_mtm(z_cur,  shock_mode, shock_type, base_shock_bp, shock_curves, multiplier,    t,       current_date, short_mult)  if z_cur  else 0.0
+                prev_m = calculate_daily_mtm(z_prev, shock_mode, shock_type, base_shock_bp, shock_curves, prev_mult_bd, prev_cal, prev_date_bd, prev_sf_bd)  if z_prev else 0.0
                 # 구간 현재 PVBP 합산 (에이징 반영) — 암묵적 bp 역산용
                 zone_pvbp = sum(
                     (p.pvbp or 0.0) * max(float(p.remainingDays or 1) - t, 0.0) / max(float(p.remainingDays or 1), 1.0)
@@ -557,8 +705,8 @@ def build_chart_data(
             # 단기(1D/3M): BOK 정책금리 직결 → _bok_event_bp 그대로 사용
             # 장기(1Y+):  IRS FM은 항상 linear ramp(factor=day/sim_days) 사용
             #              채권 커스텀 경로(_factor)와 독립적 → IRS 쇼크 커브 × ramp 증분
-            _bok_event_bp  = sum(e["bp"] for e in _short_evts if e["day"] == t)
-            _irs_ramp_step = 1.0 / max(sim_days, 1)  # IRS daily ramp 증분 (1/sim_days)
+            _bok_event_bp  = sum(e["bp"] for e in _short_evts if prev_cal < e["day"] <= t)
+            _irs_ramp_step = dt_cal / max(sim_days, 1)  # 영업일 기간 ramp 증분 (월요일=3/sim_days)
             _KRD_PAIRS = [
                 ("1D", 1/365), ("3M", 0.25), ("6M", 0.5),  ("9M", 0.75),
                 ("1Y", 1.0),   ("1.5Y", 1.5), ("2Y", 2.0), ("3Y", 3.0),
@@ -601,7 +749,7 @@ def build_chart_data(
                     _kv = _krd.get(_tn, 0.0) or 0.0
                     if abs(_kv) < 1:
                         continue
-                    # 해당 테너의 IRS ramp 일별 증분: 쇼크 커브에서 τ별 크기 보간 × (1/sim_days)
+                    # 해당 테너의 IRS ramp 증분: 쇼크 커브에서 τ별 크기 보간 × (dt_cal/sim_days)
                     _irs_d_bp = float(np.interp(_ty, _irs_sc_t, _irs_sc_bp)) * _irs_ramp_step
                     if _ty < 0.1:         # 1D — BOK 정책금리 직결
                         _irs_1p += _kv;  _irs_1d -= _kv * _bok_event_bp
@@ -627,20 +775,18 @@ def build_chart_data(
             })
             bok_breakdown = bd
         # 일별 캐리: 채권만 calculate_daily_carry, IRS는 FM 엔진 리턴 값 사용 (리픽싱 비선형 반영)
-        bond_carry  = calculate_daily_carry(bond_positions, shock_mode, shock_type, base_shock_bp, shock_curves, active_rate, multiplier, t, current_date)
-        irs_carry_t = float(irs_fm_carry[t])
+        bond_carry  = calculate_daily_carry(bond_positions, shock_mode, shock_type, base_shock_bp, shock_curves, active_rate, multiplier, t, current_date, dt_cal=dt_cal)
+        irs_carry_t = float(np.sum(irs_fm_carry[prev_cal + 1:t + 1]))
         # 만기 채권의 재투자 수익: Notional 기준으로 Funding Cost와 정확히 상쇄
         reinvested_cash = sum(
             p.notional or 0.0
             for p in bond_positions
             if float(p.remainingDays or 0) <= t
         )
-        daily_cash_return = reinvested_cash * active_rate / 365.0
+        daily_cash_return = reinvested_cash * active_rate * dt_cal / 365.0
 
-        # Day 0은 모든 손익이 0에서 출발 — Day 1부터 캐리 누적
-        if t > 0:
-            cumulative_bond_carry += (bond_carry or 0.0) + daily_cash_return
-            cumulative_irs_carry  += (irs_carry_t or 0.0)
+        cumulative_bond_carry += (bond_carry or 0.0) + daily_cash_return
+        cumulative_irs_carry  += (irs_carry_t or 0.0)
 
         # 스왑손익 = IRS MTM + 누적 IRS 캐리
         swap_pnl  = irs_mtm_t + cumulative_irs_carry
@@ -662,6 +808,9 @@ def build_chart_data(
             entry["bokBreakdown"] = bok_breakdown
         chart_data.append(entry)
 
+        prev_cal        = t
+        prev_short_mult = short_mult
+
     last = chart_data[-1] if chart_data else {}
     summary = {
         "finalMTM":   last.get("mtmPnL", 0),
@@ -676,7 +825,9 @@ def build_chart_data(
 
 def build_pvbp_sensitivity(positions: list[FrontendPosition]) -> list[dict]:
     sectors = ["국고채", "통안채", "특은채", "시은채", "공사채", "여전채", "회사채", "IRS", "OIS"]
-    tenors = ["1D", "3M", "6M", "9M", "1Y", "1.5Y", "2Y", "3Y", "4Y", "5Y", "7Y", "10Y"]
+    # qe.KRD_NAMES를 그대로 참조(하드코딩된 별도 목록이면 엔진에 새 테너를 추가해도
+    # 여기서 누락되어 "합계"가 실제 평행이동 PVBP와 어긋난다 — 6Y/8Y/9Y 추가 시 실제로 발생했던 문제)
+    tenors = qe.KRD_NAMES
 
     rows = [
         {"sector": p.sector, **{t: float(p.krdMap.get(t) or 0) for t in tenors}}
@@ -778,7 +929,11 @@ def enrich_irs_pvbp(
     irsCurves가 비어있으면 flat 3% 커브를 fallback으로 사용.
     채권 포지션은 그대로 통과.
     """
-    par_rates = qe.parse_irs_curves(irs_curves)
+    try:
+        _enrich_base_date = date.fromisoformat(str(base_date_str)[:10])
+    except Exception:
+        _enrich_base_date = date.today()
+    par_rates = qe.parse_irs_curves(irs_curves, base_date=_enrich_base_date)
 
     enriched: list[FrontendPosition] = []
     for p in positions:
@@ -800,6 +955,48 @@ def enrich_irs_pvbp(
             t_next = t_mat * 0.1 if t_mat < 0.25 else 0.25
         t_next = max(min(t_next, t_mat), 1.0 / 365.0)
 
+        # startDate가 있으면 실제 ISDA 스케줄(Forward Generation + EOM + Modified
+        # Following + 만기 스냅)을 그대로 재현해 compute_irs_krd_map에 전달한다.
+        # 이렇게 하면 compute_irs_npv 내부의 "t_maturity/t_next_payment 두 float만
+        # 보고 날짜를 역산"하는 근사 로직을 완전히 건너뛰므로, 시작일 day-of-month가
+        # 만기일과 다른 경우(예: 매달 16일 지급인데 만기가 18일)의 마지막 구간
+        # 스텁까지 정확해진다. startDate가 없으면(프론트가 못 채운 레거시 포지션)
+        # None으로 두어 기존 근사 경로로 폴백.
+        _base = date.fromisoformat(str(base_date_str)[:10])
+        _settle_date = next_kr_business_day(_base)  # 결제일(T+1 영업일, 한국 공휴일 반영)
+
+        real_pay_dates = None
+        real_accruals = None
+        real_start_date = None
+        if p.startDate:
+            try:
+                _sdate = date.fromisoformat(str(p.startDate)[:10])
+                _mat_date = qe._modfol_bd(_base + timedelta(days=round(t_mat * 365)))
+                if _mat_date > _sdate:
+                    _trade_tmp = qe.IRS_Trade(
+                        _sdate, _mat_date, p.couponRate or 0.0,
+                        int(p.direction or 1), p.notional or 0.0, sector=p.sector or "IRS",
+                    )
+                    real_pay_dates = _trade_tmp.pay_dates
+                    real_accruals = _trade_tmp.accruals
+                    real_start_date = _sdate
+            except Exception:
+                real_pay_dates = None
+                real_accruals = None
+                real_start_date = None
+
+        # 병행 방법론(linear-on-rate 보간 + 결제일 기준 할인)의 current_float_rate_pct:
+        # 실제 스케줄을 알 때만 "리셋일이 [평가일, 결제일]에 걸리는 롤링 종목"을
+        # 판정해 3M par rate로 리픽싱(resolve_current_float_rate). 실제 스케줄이
+        # 없으면(startDate 미전달) 이 판정 자체가 불가능하므로 프론트 값 그대로 사용.
+        _settle_float_rate = p.currentFloatRate or 0.0
+        if real_pay_dates is not None:
+            _settle_float_rate = qe.resolve_current_float_rate(
+                pay_dates=real_pay_dates, start_date=real_start_date, val_date=_base,
+                settle_date=_settle_date, cutoff_date=_settle_date,
+                par_rates=par_rates, file_float_rate_pct=p.currentFloatRate or 0.0,
+            )
+
         pvbp = qe.compute_irs_pvbp(
             par_rates          = par_rates,
             notional           = p.notional or 0.0,
@@ -807,8 +1004,12 @@ def enrich_irs_pvbp(
             direction          = int(p.direction or 1),
             t_maturity         = t_mat,
             t_next_payment     = t_next,
-            current_float_rate_pct = p.currentFloatRate or 0.0,  # % 단위
+            current_float_rate_pct = _settle_float_rate,  # % 단위
             sector             = p.sector or "IRS",
+            sim_date           = _settle_date,
+            df_fn              = qe.df_linear_rate,
+            pay_dates          = real_pay_dates,
+            accruals           = real_accruals,
         )
         krd = qe.compute_irs_krd_map(
             par_rates          = par_rates,
@@ -817,9 +1018,11 @@ def enrich_irs_pvbp(
             direction          = int(p.direction or 1),
             t_maturity         = t_mat,
             t_next_payment     = t_next,
-            current_float_rate_pct = p.currentFloatRate or 0.0,
+            current_float_rate_pct = _settle_float_rate,
             sector             = p.sector or "IRS",
-            sim_date           = date.fromisoformat(str(base_date_str)[:10]),
+            sim_date           = _settle_date,
+            pay_dates          = real_pay_dates,
+            accruals           = real_accruals,
         )
         theta = qe.compute_irs_theta(
             par_rates          = par_rates,

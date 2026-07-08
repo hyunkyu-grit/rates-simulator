@@ -24,6 +24,7 @@ export interface Position {
   currentFloatRate?: number;
   totalDailyPnL?: number;
   direction: number;
+  startDate?: string;
 }
 
 export interface PVBPSensitivity {

@@ -6,7 +6,7 @@ import { differenceInDays } from 'date-fns';
 
 interface ExcelUploaderProps {
   onDataLoaded: (data: any[]) => void;
-  onParRatesLoaded?: (parRates: { t: number; rate: number }[]) => void;
+  onParRatesLoaded?: (parRates: { t: number; rate: number; maturityDate?: string }[]) => void;
   baseDate?: string;
 }
 
@@ -17,6 +17,25 @@ const parseExcelDate = (excelDate: any) => {
     return new Date(Math.round((excelDate - 25569) * 86400 * 1000));
   }
   return new Date(excelDate);
+};
+
+// 종목명("SEQ/CCY/YYMMDD-YYMMDD/RATE/TYPE")에서 진짜 최초 시작일을 파싱.
+// 파일의 '시작일' 컬럼은 롤링 종목(이미 리셋을 거친 종목)의 경우 원래 거래
+// 시작일이 아니라 '현재 이자구간의 시작일'(사내 시스템이 매 분기 갱신하는
+// 롤링값)을 담고 있을 수 있다 — 예: 시작일 컬럼이 2026-03-23이지만 종목명은
+// 251222-271222(진짜 최초 시작일 2025-12-22). ISDA Forward Generation은
+// "항상 원래 앵커에서 n개월"로 지급일을 계산하므로, 롤링된 날짜를 앵커로
+// 잘못 넣으면 그 뒤 지급일이 하루 정도씩 밀린다(백엔드에서 실측 확인).
+// 종목명의 날짜가 더 신뢰할 수 있는 앵커라 이를 우선 사용한다.
+const parseNameStartDate = (name: string): string | null => {
+  const m = String(name || '').match(/(\d{6})-(\d{6})/);
+  if (!m) return null;
+  const s = m[1];
+  const yy = parseInt(s.slice(0, 2), 10);
+  const mm = parseInt(s.slice(2, 4), 10);
+  const dd = parseInt(s.slice(4, 6), 10);
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+  return `${2000 + yy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
 };
 
 // KRD 기둥 (4Y, 7Y 포함)
@@ -225,7 +244,7 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
           });
 
           // 2. IRS Par Rate 시트 파싱
-          let irsParRates: { t: number; rate: number }[] = [];
+          let irsParRates: { t: number; rate: number; maturityDate?: string }[] = [];
           const parRateSheetName = wb.SheetNames.find(
             n => n.toLowerCase().includes('par rate') || n.toLowerCase().includes('zero curve')
           );
@@ -234,10 +253,20 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
             irsParRates = (prData as any[]).map((row: any) => {
               const keys = Object.keys(row);
               const tenorKey = keys.find(k => String(k).includes('테너') || String(k).includes('연물')) || keys[0];
-              const rateKey  = keys.find(k => String(k).includes('당일') || String(k).includes('mid') || String(k).includes('금리'));
+              const rateKey  = keys.find(k => String(k).includes('당일') || String(k).includes('mid') || String(k).includes('금리') || String(k).toLowerCase().includes('rate'));
+              const matKey   = keys.find(k => String(k).includes('만기'));
               const t = parseTenorToYears(String(row[tenorKey] || ''));
               const rate = rateKey ? Number(row[rateKey]) / 100 : 0;
-              return { t, rate };
+              // '만기' 열이 있으면 실제 달력 만기일(휴일 이월 등이 이미 반영된 값)을 함께 전달
+              // → 백엔드 부트스트랩이 라벨 T(0.25/1.5/…) 대신 실제 만기 기준 T를 사용하도록 함
+              let maturityDate: string | undefined;
+              if (matKey && row[matKey]) {
+                const d = parseExcelDate(row[matKey]);
+                if (!isNaN(d.getTime())) {
+                  maturityDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                }
+              }
+              return { t, rate, maturityDate };
             }).filter(item => item.t > 0 && !isNaN(item.rate));
             if (onParRatesLoaded) onParRatesLoaded(irsParRates);
           }
@@ -260,11 +289,19 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
               const daysToMaturity = Math.max(0, differenceInDays(maturityDate, pricingDate));
               const t_maturity = daysToMaturity / 365;
 
+              // 🚀 [수정된 코드] 마이너스 액면(미러 거래) 완벽 대응 로직
               const rawNotional = Number(row['현재액면(원화)']) || 0;
-              const notional = Math.abs(rawNotional);
+              const notional = Math.abs(rawNotional); // 시스템 계산을 위해 액면은 무조건 양수(절댓값)로 처리
+
               const sector = String(row['기초자산1']).includes('CD') ? 'IRS' : 'OIS';
-              const rawDirection = String(row['지급 수취']).trim() === '수취' ? 1 : -1;
-              const direction = rawNotional < 0 ? -rawDirection : rawDirection;
+
+              // 딜링룸 관행에 맞춘 기본 부호: 수취(+) = 1, 지급(-) = -1
+              let direction = String(row['지급 수취']).trim() === '수취' ? 1 : -1; 
+
+              // [핵심] 엑셀 원장의 액면이 마이너스라면, 포지션 방향을 완전히 반대로 뒤집음! (-200억 Pay -> +200억 Rec)
+              if (rawNotional < 0) {
+                direction = direction * -1;
+              }
 
               const fixedRateStr = row['구조화쿠폰'] || row['계약이율'] || row['표면이율'] || row['고정금리'] || row['이율'];
               const couponRate = fixedRateStr ? Number(fixedRateStr) : 3.5;  
@@ -274,6 +311,18 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
 
               const irsMaturityStr = `${maturityDate.getFullYear()}-${String(maturityDate.getMonth()+1).padStart(2,'0')}-${String(maturityDate.getDate()).padStart(2,'0')}`;
 
+              // 시작일: 종목명에 내재된 진짜 최초 시작일을 우선 사용(롤링 종목의
+              // '시작일' 컬럼 오염 방지), 파싱 실패 시에만 파일의 '시작일' 컬럼으로 폴백
+              const nameStartDate = parseNameStartDate(String(row['종목명'] || ''));
+              let fileStartDateStr: string | undefined;
+              if (row['시작일']) {
+                const sd = parseExcelDate(row['시작일']);
+                if (!isNaN(sd.getTime())) {
+                  fileStartDateStr = `${sd.getFullYear()}-${String(sd.getMonth() + 1).padStart(2, '0')}-${String(sd.getDate()).padStart(2, '0')}`;
+                }
+              }
+              const startDate = nameStartDate || fileStartDateStr;
+
               return {
                 id: `irs-${index}`,
                 name: String(row['종목명']) || '',
@@ -281,14 +330,15 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
                 bondType: 'swap',
                 sector: sector,
                 maturityDate: irsMaturityStr,
+                startDate,
                 notional: notional,
                 evaluationAmount: Number(row['평가금액']) || 0,
                 remainingDays: Math.round(t_maturity * 365),
                 tenor: '10Y',
-                frequency: 4,          
-                couponRate,            
-                direction,             
-                currentFloatRate,      
+                frequency: 4,
+                couponRate,
+                direction,
+                currentFloatRate,
                 pvbp: 0,
                 entryYield: 0,
                 entryYieldPurchase: 0,
