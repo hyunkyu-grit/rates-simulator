@@ -52,14 +52,13 @@ interface Props {
   positions: Position[];
   baseDate: string;
   fundingRate: number;
-  shockCurves?: ShockCurves;         // 시나리오 충격 (chartData 전용)
   dailyShockCurves?: ShockCurves;    // 당일 실제 금리변동 (bookDailyPnL 전용)
   fundingEvents?: FundingEvent[];
-  irsParRates?: { t: number; rate: number }[];
+  irsParRates?: { t: number; rate: number; maturityDate?: string; tenor?: string }[];
   onMetricsUpdate?: (pvbp: PVBPSensitivity[], bookPnLs: BookDailyPnL[]) => void;
 }
 
-export default function ScenarioSimulator({ positions, baseDate, fundingRate, shockCurves, dailyShockCurves, fundingEvents: propFundingEvents, irsParRates = [], onMetricsUpdate }: Props) {
+export default function ScenarioSimulator({ positions, baseDate, fundingRate, dailyShockCurves, fundingEvents: propFundingEvents, irsParRates = [], onMetricsUpdate }: Props) {
   const [simDays, setSimDays] = useState<number>(180);
   const [baseShockBp, setBaseShockBp] = useState<string>('30');
   const [waypoints, setWaypoints] = useState<{ day: number; bp: number }[]>([
@@ -84,6 +83,17 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
   const [summary, setSummary] = useState({ finalMTM: 0, finalCarry: 0, finalSwap: 0, finalTotal: 0, breakEvenDay: -1 });
   const [irsEvents, setIrsEvents] = useState<any[]>([]);
   const [showIrsEvents, setShowIrsEvents] = useState(false);
+  const [irsRecon, setIrsRecon] = useState<any[]>([]);
+  const [showIrsRecon, setShowIrsRecon] = useState(false);
+  const [irsReconView, setIrsReconView] = useState<'pnl' | 'pvbp' | 'cbp'>('pnl');
+  const [showCurvePreview, setShowCurvePreview] = useState(false);
+  const [lastRunConfig, setLastRunConfig] = useState<{
+    shockCurves: ShockCurves;
+    simDays: number;
+    baseShockBp: number;
+    waypoints: { day: number; bp: number }[];
+    fundingSteps: { day: number; cumBp: number }[];
+  } | null>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const [chartContainerWidth, setChartContainerWidth] = useState(0);
 
@@ -201,7 +211,9 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
       setChartData(result.chartData ?? []);
       if (result.summary) setSummary(result.summary);
       if (result.irsSettlementEvents) setIrsEvents(result.irsSettlementEvents);
+      if (result.irsDailyReconciliation) setIrsRecon(result.irsDailyReconciliation);
       if (onMetricsUpdate) onMetricsUpdate(result.pvbpSensitivity ?? [], result.bookDailyPnLs ?? []);
+      setLastRunConfig({ shockCurves: generatedShockCurves, simDays, baseShockBp: toNum(baseShockBp), waypoints, fundingSteps });
       setIsSimulated(true);
     } catch (err) {
       console.error('시뮬레이션 오류:', err);
@@ -259,16 +271,16 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 h-[calc(100vh-120px)]">
-      
-      {/* 좌측: 시나리오 설정 패널 (1칸) */}
-      <div className="bg-gray-800 rounded-lg p-5 shadow-xl col-span-1 flex flex-col">
+    <div className="flex gap-6 h-[calc(100vh-120px)]">
+
+      {/* 좌측: 시나리오 설정 패널 (고정 너비, 축소 방지) */}
+      <div className="bg-gray-800 rounded-lg p-5 shadow-xl flex flex-col w-[420px] min-w-[420px] shrink-0 overflow-hidden">
         <div className="mb-5">
           <h2 className="text-xl font-bold text-blue-300">시나리오 조건 설정</h2>
           <p className="text-xs text-gray-400 mt-1">국채 3Y 기준 금리 경로 설계</p>
         </div>
 
-        <div className="space-y-5 flex-1 overflow-y-auto pr-1">
+        <div className="space-y-5 flex-1 overflow-y-auto overflow-x-hidden pr-1">
           {/* 1. 시뮬레이션 기간 */}
           <div>
             <label className="block text-sm font-medium text-gray-300 mb-2">시뮬레이션 기간</label>
@@ -460,7 +472,7 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
                             prev.map(x => x.id === ev.id ? { ...x, date: e.target.value } : x)
                           )
                         }
-                        className="flex-1 bg-gray-900 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:outline-none focus:border-purple-500"
+                        className="flex-1 min-w-0 bg-gray-900 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:outline-none focus:border-purple-500"
                       />
                       <input
                         type="text"
@@ -500,8 +512,8 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
         </button>
       </div>
 
-      {/* 우측: 차트 및 결과 요약 (3칸) */}
-      <div className="bg-gray-800 rounded-lg p-5 shadow-xl col-span-1 lg:col-span-3 flex flex-col">
+      {/* 우측: 차트 및 결과 (남은 공간 전체) */}
+      <div className="bg-gray-800 rounded-lg p-5 pr-10 shadow-xl flex flex-col flex-1 min-w-0">
         {errorMsg && (
           <div className="bg-red-900/60 border border-red-500 text-red-200 px-4 py-3 rounded-lg mb-3 flex items-start space-x-3">
             <span className="text-red-400 text-xl flex-shrink-0">⚠</span>
@@ -530,7 +542,19 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
           <>
             <div className="flex justify-between items-end mb-4">
               <div>
-                <h2 className="text-xl font-bold text-blue-300">Total Return 누적 궤적</h2>
+                <div className="flex items-center gap-3">
+                  <h2 className="text-xl font-bold text-blue-300">Total Return 누적 궤적</h2>
+                  <button
+                    onClick={() => setShowCurvePreview(v => !v)}
+                    className={`text-xs px-2.5 py-1 rounded-md border transition ${
+                      showCurvePreview
+                        ? 'bg-blue-600 border-blue-500 text-white'
+                        : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-blue-300 hover:border-blue-700'
+                    }`}
+                  >
+                    📈 적용된 커브 {showCurvePreview ? '숨기기' : '보기'}
+                  </button>
+                </div>
                 <p className="text-xs text-gray-400 mt-1">자본손익(MTM)과 이자수익(Carry)의 상쇄 효과 분석</p>
               </div>
               <div className="flex space-x-4 bg-gray-900 p-3 rounded-lg border border-gray-700">
@@ -564,7 +588,19 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
                 </div>
               </div>
             </div>
-            
+
+            {showCurvePreview && lastRunConfig && (
+              <div className="h-[280px] mb-4 flex-shrink-0 flex flex-col">
+                <ScenarioPreviewChart
+                  shockCurves={lastRunConfig.shockCurves}
+                  simDays={lastRunConfig.simDays}
+                  baseShockBp={lastRunConfig.baseShockBp}
+                  waypoints={lastRunConfig.waypoints}
+                  fundingSteps={lastRunConfig.fundingSteps}
+                />
+              </div>
+            )}
+
             {summary.breakEvenDay > 0 && (
               <div className="bg-green-900/30 border border-green-800 text-green-300 px-4 py-2 rounded-lg text-sm mb-4 font-medium flex items-center">
                 <span className="mr-2">🎯</span>
@@ -750,6 +786,119 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
               </div>
             )}
 
+            {/* IRS 일별 손익 대사 테이블 */}
+            {irsRecon.length > 0 && (() => {
+              const TENORS = ["1D","3M","6M","9M","1Y","1.5Y","2Y","3Y","4Y","5Y","6Y","7Y","8Y","9Y","10Y"];
+              const fmtM = (v: number) => {
+                const m = Math.round(v / 1000) / 10;
+                return (m >= 0 ? '+' : '') + m.toFixed(1);
+              };
+              const fmtBp2 = (v: number) => (v >= 0 ? '+' : '') + v.toFixed(3);
+              const getCellVal = (row: any, tenor: string): string => {
+                if (irsReconView === 'pnl')  return fmtM(row.pnl?.[tenor] ?? 0);
+                if (irsReconView === 'pvbp') return fmtM(row.pvbp?.[tenor] ?? 0);
+                return fmtBp2(row.cumulativeBp?.[tenor] ?? 0);
+              };
+              const getCellColor = (row: any, tenor: string): string => {
+                const v = irsReconView === 'cbp'
+                  ? (row.cumulativeBp?.[tenor] ?? 0)
+                  : irsReconView === 'pvbp' ? (row.pvbp?.[tenor] ?? 0) : (row.pnl?.[tenor] ?? 0);
+                return v > 0 ? 'text-green-400' : v < 0 ? 'text-red-400' : 'text-gray-500';
+              };
+              const firstRow = irsRecon[0];
+              return (
+                <div className="bg-gray-900/70 border border-indigo-800/40 rounded-lg p-3 mb-3">
+                  <button
+                    onClick={() => setShowIrsRecon(v => !v)}
+                    className="flex items-center justify-between w-full"
+                  >
+                    <span className="text-xs font-semibold text-indigo-300">
+                      IRS 일별 손익 대사 ({irsRecon.length}일)
+                    </span>
+                    <span className="text-xs text-gray-500">{showIrsRecon ? '▲ 접기' : '▼ 펼치기'}</span>
+                  </button>
+                  {showIrsRecon && (
+                    <div className="mt-2">
+                      {/* 뷰 토글 */}
+                      <div className="flex gap-1 mb-2">
+                        {(['pnl','pvbp','cbp'] as const).map(v => (
+                          <button
+                            key={v}
+                            onClick={() => setIrsReconView(v)}
+                            className={`px-2 py-0.5 text-xs rounded ${irsReconView === v ? 'bg-indigo-600 text-white' : 'bg-gray-700 text-gray-400'}`}
+                          >
+                            {v === 'pnl' ? '손익(만)' : v === 'pvbp' ? 'PVBP(만)' : '누적Δbp'}
+                          </button>
+                        ))}
+                        <span className="text-xs text-gray-500 ml-2 self-center">
+                          일 Δbp: {TENORS.map(t => `${t}=${fmtBp2(firstRow?.dailyDbp?.[t] ?? 0)}`).join(' | ')}
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="text-[11px] border-separate border-spacing-0 w-full">
+                          <thead>
+                            <tr className="text-gray-400 border-b border-gray-700 bg-gray-800">
+                              <th className="text-left py-0.5 px-1.5 sticky left-0 bg-gray-800 z-20 whitespace-nowrap">날짜</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap">D+</th>
+                              {TENORS.map(t => (
+                                <th key={t} className="text-right py-0.5 px-1 whitespace-nowrap">{t}</th>
+                              ))}
+                              {/* 핵심 7컬럼 — 우측 고정 */}
+                              <th className="text-right py-0.5 px-1 border-l border-gray-600 whitespace-nowrap sticky right-[336px] bg-gray-800 z-20 text-emerald-400">추정P&L</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[280px] bg-gray-800 z-20" title="순수 NPV 변화 (금리MTM+Theta)">순NPV변화</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[224px] bg-gray-800 z-20" title="리픽싱 정산 현금흐름">실현CF</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[168px] bg-gray-800 z-20 text-sky-400" title="순NPV변화 + 실현CF">실제P&L</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[112px] bg-gray-800 z-20 text-purple-400" title="커브를 기준일 시점에 고정하고 시간만 경과시켰을 때의 순수 시간가치 손익">세타손익</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[56px] bg-gray-800 z-20 text-teal-400" title="실제P&L − 세타손익 (그날 실제 커브 변동으로 인한 손익)">평가손익</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-0 bg-gray-800 z-20" title="실제P&L − 추정P&L (양수=모델 과소추정)">잔차</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {irsRecon.map((row: any) => {
+                              const residual = row.residual ?? ((row.npvChange ?? 0) + (row.settleCf ?? 0)) - (row.totalEstPnl ?? 0);
+                              return (
+                                <tr key={row.day} className="group border-b border-gray-800/60 hover:bg-indigo-950/50 transition-colors duration-75">
+                                  <td className="py-0.5 px-1.5 text-gray-300 sticky left-0 bg-gray-900 group-hover:bg-indigo-950 z-10 whitespace-nowrap transition-colors duration-75">{row.date}</td>
+                                  <td className="py-0.5 px-1 text-right text-gray-500 whitespace-nowrap">D+{row.day}</td>
+                                  {TENORS.map(t => (
+                                    <td key={t} className={`py-0.5 px-1 text-right font-mono whitespace-nowrap ${getCellColor(row, t)}`}>
+                                      {getCellVal(row, t)}
+                                    </td>
+                                  ))}
+                                  {/* 핵심 7컬럼 — 우측 고정 */}
+                                  <td className={`py-0.5 px-1 text-right font-mono font-semibold border-l border-gray-700 whitespace-nowrap sticky right-[336px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.totalEstPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                    {fmtM(row.totalEstPnl ?? 0)}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[280px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.npvChange ?? 0) >= 0 ? 'text-green-300' : 'text-red-300'}`}>
+                                    {fmtM(row.npvChange ?? 0)}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[224px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.settleCf ?? 0) >= 0 ? 'text-blue-400' : 'text-orange-400'}`}>
+                                    {fmtM(row.settleCf ?? 0)}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono font-semibold whitespace-nowrap sticky right-[168px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${((row.npvChange ?? 0) + (row.settleCf ?? 0)) >= 0 ? 'text-sky-400' : 'text-red-400'}`}>
+                                    {fmtM((row.npvChange ?? 0) + (row.settleCf ?? 0))}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[112px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.thetaPnl ?? 0) >= 0 ? 'text-purple-300' : 'text-purple-500'}`}>
+                                    {fmtM(row.thetaPnl ?? 0)}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[56px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.valuationPnl ?? 0) >= 0 ? 'text-teal-300' : 'text-teal-500'}`}>
+                                    {fmtM(row.valuationPnl ?? 0)}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-0 bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${Math.abs(residual) < 100000 ? 'text-gray-500' : residual >= 0 ? 'text-yellow-400' : 'text-orange-400'}`}>
+                                    {fmtM(residual)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div ref={chartContainerRef} className="flex-1 w-full min-h-[300px]">
               {chartContainerWidth > 0 && <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={chartData} margin={{ top: 20, right: 30, left: 20, bottom: 5 }}>
@@ -777,7 +926,8 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, sh
                   )}
                   <Line type="monotone" dataKey="mtmPnL" stroke="#EF4444" strokeWidth={2} dot={false} name="채권 평가손익(MTM)" />
                   <Line type="monotone" dataKey="cumulativeCarry" stroke="#3B82F6" strokeWidth={2} dot={false} name="채권 누적캐리(Carry)" />
-                  <Line type="monotone" dataKey="swapPnL" stroke="#A78BFA" strokeWidth={2} dot={false} name="스왑손익(IRS)" />
+                  <Line type="monotone" dataKey="swapThetaPnL" stroke="#A78BFA" strokeWidth={2} dot={false} name="스왑세타손익" />
+                  <Line type="monotone" dataKey="swapValuationPnL" stroke="#2DD4BF" strokeWidth={2} dot={false} name="스왑평가손익" />
                   <Line type="monotone" dataKey="totalPnL" stroke="#10B981" strokeWidth={4} dot={false} name="Total Return (합계)" />
                 </LineChart>
               </ResponsiveContainer>}

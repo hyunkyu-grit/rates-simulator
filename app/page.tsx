@@ -17,9 +17,8 @@ export default function PortfolioDashboard() {
   const [fundingRate, setFundingRate] = useState<number>(0.0420);
   const [fundingRateInput, setFundingRateInput] = useState<string>('');
   const [dailyShockCurves, setDailyShockCurves] = useState<ShockCurves>({ bondCurves: {}, swapCurve: [] });
-  const [scenarioShockCurves, setScenarioShockCurves] = useState<ShockCurves>({ bondCurves: {}, swapCurve: [] });
   const [activeTab, setActiveTab] = useState<'dashboard' | 'scenario'>('dashboard');
-  const [irsParRates, setIrsParRates] = useState<{ t: number; rate: number }[]>([]);
+  const [irsParRates, setIrsParRates] = useState<{ t: number; rate: number; maturityDate?: string; tenor?: string }[]>([]);
 
   const { pvbpSensitivity, bookDailyPnLs, positionSummaries, calculateScenarioPnL, setMetrics } = usePortfolioMetrics(positions, dailyShockCurves, fundingRate, baseDate, irsParRates);
 
@@ -74,14 +73,10 @@ export default function PortfolioDashboard() {
         </div>
 
         <div style={{ display: activeTab === 'scenario' ? 'block' : 'none' }} className="w-full h-[calc(100vh-120px)]">
-          <div className="mb-4">
-            <ShiftMatrixUploader onShiftMatrixLoaded={setScenarioShockCurves} title="시나리오 가상 금리변동표 업로드" />
-          </div>
           <ScenarioSimulator
             positions={positions}
             baseDate={baseDate}
             fundingRate={fundingRate}
-            shockCurves={scenarioShockCurves}
             dailyShockCurves={dailyShockCurves}
             irsParRates={irsParRates}
             onMetricsUpdate={setMetrics}
@@ -94,7 +89,7 @@ export default function PortfolioDashboard() {
   return (
     <div className="min-h-screen bg-gray-900 text-white">
       <Navigation />
-      <div className="container mx-auto p-4">
+      <div className="max-w-[1600px] mx-auto w-full px-4 py-4">
         <div className="flex flex-col space-y-4 mb-6">
           <div className="flex justify-between items-center">
             <div className="flex items-center space-x-4">
