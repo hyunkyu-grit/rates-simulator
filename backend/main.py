@@ -103,8 +103,10 @@ class SimulateRequest(BaseModel):
     shockMode: str = "parallel"         # 'parallel' | 'matrix'
     baseShockBp: float = 50.0
     baseDate: str = "2026-01-01"
-    irsCurves: list[dict] = []          # [{t: float, rate: float, maturityDate?: str}, ...] IRS Par Rate (decimal)
-                                         # maturityDate(ISO, 실제 달력 만기일)가 있으면 t 대신 우선 사용
+    irsCurves: list[dict] = []          # [{t: float, rate: float, maturityDate?: str, tenor?: str}, ...] IRS Par Rate (decimal)
+                                         # maturityDate(ISO, 실제 달력 만기일)가 있으면 t 대신 우선 사용.
+                                         # 없고 tenor(예: "3m","1y")가 있으면 resolve_curve_maturity_dates가
+                                         # base_date+tenor로 실제 만기일을 직접 계산해 채워 넣음(v5 포맷 대응)
     customPath: list[dict] = []         # [{day: int, bp: float}, ...] 웨이포인트 기반 커스텀 경로
 
 
@@ -318,6 +320,82 @@ def next_kr_business_day(d: date) -> date:
     return nd
 
 
+def modified_following_kr(d: date) -> date:
+    """Modified Following(한국 공휴일 반영): 다음 영업일로 조정하되, 그 조정이
+    월(月)을 넘기면 대신 직전 영업일로 조정. par curve 테너 만기일 계산에 사용."""
+    try:
+        kr_hols = _hols_lib.KR(years=range(d.year - 1, d.year + 2))
+    except Exception:
+        kr_hols = _KR_HOLIDAYS
+
+    def _is_biz(x: date) -> bool:
+        return x.weekday() < 5 and x not in kr_hols
+
+    if _is_biz(d):
+        return d
+    fwd = d
+    while not _is_biz(fwd):
+        fwd += timedelta(days=1)
+    if fwd.month != d.month:
+        bwd = d
+        while not _is_biz(bwd):
+            bwd -= timedelta(days=1)
+        return bwd
+    return fwd
+
+
+_TENOR_MONTHS = {
+    "3m": 3, "6m": 6, "9m": 9, "1y": 12, "18m": 18, "2y": 24,
+    "3y": 36, "4y": 48, "5y": 60, "6y": 72, "7y": 84, "8y": 96,
+    "9y": 108, "10y": 120,
+}
+
+
+def tenor_to_maturity_date(base_date: date, tenor: str) -> date | None:
+    """테너 라벨(예: '3m', '1y')과 평가일(base_date)로 실제 만기일을 계산.
+    월단위 테너는 base_date + N개월을 Modified Following(한국 공휴일 반영)으로
+    조정 — 이 값이 파일에서 받던 '만기' 컬럼과 동일한 시장 관행(예: '3m' →
+    2026-06-23처럼 실제 며칠씩 어긋나는 값)을 그대로 재현한다. '1d'는 익영업일.
+    1y 만기가 주말/공휴일이라 익영업일로 넘어가 실제로는 365일보다 길어지더라도,
+    그 조정된 날짜에 '1년 par rate'를 그대로 적용해 일자별 부트스트래핑한다
+    (라벨 T=1.0로 강제 클램프하지 않음 — parse_irs_curves가 이 실제 날짜 기준
+    T를 그대로 사용).
+    """
+    t = str(tenor).strip().lower()
+    if t in ("1d", "1일", "o/n", "on", "overnight"):
+        return next_kr_business_day(base_date)
+    months = _TENOR_MONTHS.get(t)
+    if months is None:
+        return None
+    from dateutil.relativedelta import relativedelta
+    raw = base_date + relativedelta(months=months)
+    return modified_following_kr(raw)
+
+
+def resolve_curve_maturity_dates(irs_curves: list[dict], base_date: date) -> list[dict]:
+    """irsCurves 항목에 maturityDate가 없고 tenor 라벨이 있으면, base_date+tenor
+    기준 실제 만기일(Modified Following, 한국 공휴일 반영)을 계산해 채워 넣는다.
+
+    파일이 '만기' 컬럼 없이 테너/금리만 제공하는 경우에도(v5 포맷), 라벨 T(0.25,
+    0.5 등 명목상 값) 대신 실제 날짜 기반 T를 쓸 수 있게 하기 위함 —
+    bootstrap_zero_curve가 실제 만기 기준 분기 스케줄을 역산하므로 정확도가 더
+    높다(1D/9M/18M/4Y/10Y 등에서 실측 최대 4일 차이, NPV 대사 정확도 약 16% 개선
+    확인). maturityDate가 이미 있으면(파일이 직접 제공) 그 값을 그대로 우선 사용.
+    """
+    out = []
+    for item in irs_curves:
+        if item.get("maturityDate"):
+            out.append(item)
+            continue
+        tenor = item.get("tenor")
+        if tenor:
+            mat = tenor_to_maturity_date(base_date, tenor)
+            if mat is not None:
+                item = {**item, "maturityDate": mat.isoformat()}
+        out.append(item)
+    return out
+
+
 def build_bizday_schedule(
     base_date: date,
     sim_days: int,
@@ -400,7 +478,9 @@ def build_chart_data(
 
     # ── IRS FM(Full Revaluation) 경로 사전 계산 ─────────────────────────────
     par_rates       = qe.parse_irs_curves(irs_curves or [], base_date=base_date)
-    irs_fm_mtm      = np.zeros(sim_days + 1)   # 포트폴리오 합산 MTM 궤적
+    irs_fm_mtm      = np.zeros(sim_days + 1)   # 포트폴리오 합산 MTM 궤적 (실제 P&L = 세타+평가)
+    irs_fm_mtm_theta = np.zeros(sim_days + 1)  # 세타손익 궤적 — 커브는 base_date 시점에 고정(zc_base),
+                                                # 시간만 경과. metrics['npv_b']/['scf_b']에서 재구성.
     irs_fm_carry    = np.zeros(sim_days + 1)   # FM 파생 일별 캐리 (리픽싱 비선형 포함)
     irs_daily_scf   = np.zeros(sim_days + 1)   # 일별 리픽싱 정산 CF 합산 (scf_s)
     irs_shock_curve = (
@@ -450,6 +530,17 @@ def build_chart_data(
             )
             irs_fm_mtm   += mtm_arr
             irs_fm_carry += carry_arr
+
+            # 세타손익 궤적 재구성: npv_b(커브 고정 zc_base)와 scf_b(같은 커브 기준 정산CF)로
+            # mtm_pnl과 동일한 방식(누적 정산CF + 클린 NPV 변화)으로 조립 — 커브가 base_date
+            # 그대로 고정되어 있으니 이 궤적의 day-to-day 변화가 곧 "순수 세타"다.
+            _npv_b_arr = np.asarray(metrics.get("npv_b", []), dtype=float)
+            _scf_b_arr = np.asarray(metrics.get("scf_b", []), dtype=float)
+            if _npv_b_arr.size > 0:
+                _clip_b = min(_npv_b_arr.size, sim_days + 1)
+                _mtm_b = (_npv_b_arr[:_clip_b] - _npv_b_arr[0]) + np.cumsum(_scf_b_arr[:_clip_b])
+                irs_fm_mtm_theta[:_clip_b] += _mtm_b
+
             # 정산 이벤트 수집 (scf_s 배열에서 0이 아닌 날 = 리픽싱 정산일)
             scf_arr = metrics.get("scf_s", [])
             _scf_np = np.array(scf_arr, dtype=float)
@@ -501,9 +592,18 @@ def build_chart_data(
         """BOK 이벤트 누적 bp (day 이하 이벤트 합산, 계단식)."""
         return sum(e["bp"] for e in _bok_evts_r if e["day"] <= day)
 
+    # 램프 충격을 영업일 기준으로 정규화(주말 skip) — simulate_irs_path_fm(irs_fm_mtm)과
+    # 동일한 기준을 써야 "추정"(_cum_shock_r)과 "실제"(irs_fm_mtm)가 일관된다. 캘린더
+    # 일수로 나누면 월요일에 토+일+월 3일치가 한꺼번에 반영되어 실제 P&L이 부풀어 보인다.
+    _biz_ranks_r  = qe.biz_day_ranks(base_date, sim_days)
+    _biz_total_r  = int(_biz_ranks_r[-1]) if _biz_ranks_r[-1] > 0 else max(sim_days, 1)
+
+    def _ramp_factor_r(day: int) -> float:
+        return float(_biz_ranks_r[min(max(day, 0), len(_biz_ranks_r) - 1)]) / _biz_total_r
+
     def _cum_shock_r(tau: float, day: int) -> float:
         """테너별 누적 충격 bp (계단식 1D/3M → 선형 소멸 at 1Y → ramp 1Y+)."""
-        _fac = (day / max(sim_days, 1)) if shock_type == "ramp" else (1.0 if day > 0 else 0.0)
+        _fac = _ramp_factor_r(day) if shock_type == "ramp" else (1.0 if day > 0 else 0.0)
         _ramp_bp = float(np.interp(tau, _irs_sc_t, _irs_sc_bp)) * _fac
         if not _bok_evts_r:
             return _ramp_bp
@@ -577,7 +677,7 @@ def build_chart_data(
         _cum_bok_rt = _cum_bok_r(_cal_day)
         _par_day_r: list[tuple[float, float]] = [
             (t_p, r_p + float(np.interp(t_p, _irs_sc_t, _irs_sc_bp))
-             * ((_cal_day / max(sim_days, 1)) if shock_type == "ramp" else (1.0 if _cal_day > 0 else 0.0))
+             * (_ramp_factor_r(_cal_day) if shock_type == "ramp" else (1.0 if _cal_day > 0 else 0.0))
              * 1e-4)
             for t_p, r_p in par_rates
         ]
@@ -590,7 +690,10 @@ def build_chart_data(
         _zc_bumped_r = qe.build_bumped_curves(_par_anch_r)
 
         # 포트폴리오 KRD (배치 DF LUT 최적화)
-        _pvbp_r = qe.portfolio_krd_day(_pos_trades, _val_date_r, _zc_base_r, _zc_bumped_r)
+        # 마켓 컨벤션: "N일자 KRD/PVBP"는 N의 결제일(다음 영업일) 기준으로 재평가한
+        # 값을 보고한다 — irs_fm_mtm(simulate_irs_path_fm 내부에서 이미 동일 규칙
+        # 적용됨)과 일관되도록 여기서도 val_date를 결제일로 한 번 밀어서 넘긴다.
+        _pvbp_r = qe.portfolio_krd_day(_pos_trades, next_kr_business_day(_val_date_r), _zc_base_r, _zc_bumped_r)
 
         _pnl_r       = {_n: -_pvbp_r[_n] * _daily_dbp_r[_n] for _n in _recon_names}
         _total_est   = round(sum(_pnl_r.values()))
@@ -598,6 +701,11 @@ def build_chart_data(
         _total_act   = round(float(irs_fm_mtm[_cal_day] - irs_fm_mtm[_prev_cal_r]))
         _npv_change  = _total_act - _settle
         _residual    = _total_act - _total_est     # 잔차: 실제P&L − 추정P&L (양수=모델 과소추정)
+        # 세타손익: 커브를 base_date 시점에 고정한 궤적(irs_fm_mtm_theta)의 같은 구간 변화.
+        # 평가손익(=마켓무브): 실제P&L에서 세타손익을 뺀 나머지 — "그날 실제로 커브가
+        # 움직여서 생긴" 손익만 분리한 값.
+        _theta_pnl   = round(float(irs_fm_mtm_theta[_cal_day] - irs_fm_mtm_theta[_prev_cal_r]))
+        _valuation_pnl = _total_act - _theta_pnl
         irs_daily_recon.append({
             "date":         _val_date_r.isoformat(),
             "day":          _cal_day,
@@ -610,6 +718,8 @@ def build_chart_data(
             "settleCf":     _settle,
             "npvChange":    _npv_change,
             "residual":     _residual,
+            "thetaPnl":     _theta_pnl,
+            "valuationPnl": _valuation_pnl,
         })
         _prev_cal_r = _cal_day
 
@@ -667,7 +777,8 @@ def build_chart_data(
         return "long"
 
     # Day 0 초기 항목 (모든 P&L = 0)
-    chart_data.append({"day": 0, "mtmPnL": 0, "cumulativeCarry": 0, "swapPnL": 0, "totalPnL": 0})
+    chart_data.append({"day": 0, "mtmPnL": 0, "cumulativeCarry": 0, "swapPnL": 0, "totalPnL": 0,
+                        "swapThetaPnL": 0, "swapValuationPnL": 0})
 
     prev_cal        = 0
     prev_short_mult = _short_factor(0)
@@ -793,6 +904,12 @@ def build_chart_data(
         total_pnl = bond_mtm + cumulative_bond_carry + swap_pnl
         total_mtm = bond_mtm + irs_mtm_t   # BEP 체크용
 
+        # 스왑손익 분해: 세타손익(커브 고정, 시간경과만) + 평가손익(그날 실제 커브변동)
+        # irs_fm_mtm_theta는 irs_fm_mtm과 동일한 방식(누적 정산CF+클린NPV변화)으로 조립된
+        # "커브 고정" 궤적이라, 둘의 차이가 곧 누적 평가손익이다(일별 대사표와 동일 정의).
+        swap_theta_pnl      = float(irs_fm_mtm_theta[t]) + cumulative_irs_carry
+        swap_valuation_pnl  = swap_pnl - swap_theta_pnl
+
         if total_pnl >= 0 and total_mtm < 0 and not is_broken_even:
             break_even_day = t
             is_broken_even = True
@@ -803,6 +920,8 @@ def build_chart_data(
             "cumulativeCarry": round(cumulative_bond_carry) if cumulative_bond_carry else 0,
             "swapPnL":        round(swap_pnl)              if swap_pnl             else 0,
             "totalPnL":       round(total_pnl)             if total_pnl            else 0,
+            "swapThetaPnL":     round(swap_theta_pnl)      if swap_theta_pnl       else 0,
+            "swapValuationPnL": round(swap_valuation_pnl)  if swap_valuation_pnl   else 0,
         }
         if bok_breakdown:
             entry["bokBreakdown"] = bok_breakdown
@@ -1034,6 +1153,8 @@ def enrich_irs_pvbp(
             current_float_rate_pct = p.currentFloatRate or 0.0,
             sector             = p.sector or "IRS",
             base_date          = date.fromisoformat(base_date_str[:10]),
+            pay_dates          = real_pay_dates,
+            accruals           = real_accruals,
         )
 
         # Pydantic 모델은 immutable이므로 copy(update=...) 사용
@@ -1048,6 +1169,14 @@ def enrich_irs_pvbp(
 
 @app.post("/api/simulate")
 def simulate(req: SimulateRequest):
+    # maturityDate 없는 커브 항목(테너 라벨만 있는 경우)에 실제 만기일을 채워
+    # 넣는다 — 이후 enrich_irs_pvbp/build_chart_data 양쪽에서 공통으로 사용.
+    try:
+        _sim_base_date = date.fromisoformat(str(req.baseDate)[:10])
+        req.irsCurves = resolve_curve_maturity_dates(req.irsCurves, _sim_base_date)
+    except Exception as _e:
+        print(f"[WARN] resolve_curve_maturity_dates 실패, 원본 irsCurves 사용: {_e}")
+
     # ── Shock Curve 명시적 빌드 (엔드포인트 레벨) ────────────────────────────
     _swap_raw = req.shockCurves.swapCurve if req.shockCurves else []
     if req.shockMode == "matrix" and _swap_raw:

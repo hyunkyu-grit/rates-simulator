@@ -54,7 +54,7 @@ interface Props {
   fundingRate: number;
   dailyShockCurves?: ShockCurves;    // 당일 실제 금리변동 (bookDailyPnL 전용)
   fundingEvents?: FundingEvent[];
-  irsParRates?: { t: number; rate: number; maturityDate?: string }[];
+  irsParRates?: { t: number; rate: number; maturityDate?: string; tenor?: string }[];
   onMetricsUpdate?: (pvbp: PVBPSensitivity[], bookPnLs: BookDailyPnL[]) => void;
 }
 
@@ -840,11 +840,13 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, da
                               {TENORS.map(t => (
                                 <th key={t} className="text-right py-0.5 px-1 whitespace-nowrap">{t}</th>
                               ))}
-                              {/* 핵심 5컬럼 — 우측 고정 */}
-                              <th className="text-right py-0.5 px-1 border-l border-gray-600 whitespace-nowrap sticky right-[224px] bg-gray-800 z-20 text-emerald-400">추정P&L</th>
-                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[168px] bg-gray-800 z-20" title="순수 NPV 변화 (금리MTM+Theta)">순NPV변화</th>
-                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[112px] bg-gray-800 z-20" title="리픽싱 정산 현금흐름">실현CF</th>
-                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[56px] bg-gray-800 z-20 text-sky-400" title="순NPV변화 + 실현CF">실제P&L</th>
+                              {/* 핵심 7컬럼 — 우측 고정 */}
+                              <th className="text-right py-0.5 px-1 border-l border-gray-600 whitespace-nowrap sticky right-[336px] bg-gray-800 z-20 text-emerald-400">추정P&L</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[280px] bg-gray-800 z-20" title="순수 NPV 변화 (금리MTM+Theta)">순NPV변화</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[224px] bg-gray-800 z-20" title="리픽싱 정산 현금흐름">실현CF</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[168px] bg-gray-800 z-20 text-sky-400" title="순NPV변화 + 실현CF">실제P&L</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[112px] bg-gray-800 z-20 text-purple-400" title="커브를 기준일 시점에 고정하고 시간만 경과시켰을 때의 순수 시간가치 손익">세타손익</th>
+                              <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-[56px] bg-gray-800 z-20 text-teal-400" title="실제P&L − 세타손익 (그날 실제 커브 변동으로 인한 손익)">평가손익</th>
                               <th className="text-right py-0.5 px-1 whitespace-nowrap sticky right-0 bg-gray-800 z-20" title="실제P&L − 추정P&L (양수=모델 과소추정)">잔차</th>
                             </tr>
                           </thead>
@@ -860,18 +862,24 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, da
                                       {getCellVal(row, t)}
                                     </td>
                                   ))}
-                                  {/* 핵심 5컬럼 — 우측 고정 */}
-                                  <td className={`py-0.5 px-1 text-right font-mono font-semibold border-l border-gray-700 whitespace-nowrap sticky right-[224px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.totalEstPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                  {/* 핵심 7컬럼 — 우측 고정 */}
+                                  <td className={`py-0.5 px-1 text-right font-mono font-semibold border-l border-gray-700 whitespace-nowrap sticky right-[336px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.totalEstPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                                     {fmtM(row.totalEstPnl ?? 0)}
                                   </td>
-                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[168px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.npvChange ?? 0) >= 0 ? 'text-green-300' : 'text-red-300'}`}>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[280px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.npvChange ?? 0) >= 0 ? 'text-green-300' : 'text-red-300'}`}>
                                     {fmtM(row.npvChange ?? 0)}
                                   </td>
-                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[112px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.settleCf ?? 0) >= 0 ? 'text-blue-400' : 'text-orange-400'}`}>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[224px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.settleCf ?? 0) >= 0 ? 'text-blue-400' : 'text-orange-400'}`}>
                                     {fmtM(row.settleCf ?? 0)}
                                   </td>
-                                  <td className={`py-0.5 px-1 text-right font-mono font-semibold whitespace-nowrap sticky right-[56px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${((row.npvChange ?? 0) + (row.settleCf ?? 0)) >= 0 ? 'text-sky-400' : 'text-red-400'}`}>
+                                  <td className={`py-0.5 px-1 text-right font-mono font-semibold whitespace-nowrap sticky right-[168px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${((row.npvChange ?? 0) + (row.settleCf ?? 0)) >= 0 ? 'text-sky-400' : 'text-red-400'}`}>
                                     {fmtM((row.npvChange ?? 0) + (row.settleCf ?? 0))}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[112px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.thetaPnl ?? 0) >= 0 ? 'text-purple-300' : 'text-purple-500'}`}>
+                                    {fmtM(row.thetaPnl ?? 0)}
+                                  </td>
+                                  <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-[56px] bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${(row.valuationPnl ?? 0) >= 0 ? 'text-teal-300' : 'text-teal-500'}`}>
+                                    {fmtM(row.valuationPnl ?? 0)}
                                   </td>
                                   <td className={`py-0.5 px-1 text-right font-mono whitespace-nowrap sticky right-0 bg-gray-900 group-hover:bg-indigo-950 z-10 transition-colors duration-75 ${Math.abs(residual) < 100000 ? 'text-gray-500' : residual >= 0 ? 'text-yellow-400' : 'text-orange-400'}`}>
                                     {fmtM(residual)}
@@ -915,7 +923,8 @@ export default function ScenarioSimulator({ positions, baseDate, fundingRate, da
                   )}
                   <Line type="monotone" dataKey="mtmPnL" stroke="#EF4444" strokeWidth={2} dot={false} name="채권 평가손익(MTM)" />
                   <Line type="monotone" dataKey="cumulativeCarry" stroke="#3B82F6" strokeWidth={2} dot={false} name="채권 누적캐리(Carry)" />
-                  <Line type="monotone" dataKey="swapPnL" stroke="#A78BFA" strokeWidth={2} dot={false} name="스왑손익(IRS)" />
+                  <Line type="monotone" dataKey="swapThetaPnL" stroke="#A78BFA" strokeWidth={2} dot={false} name="스왑세타손익" />
+                  <Line type="monotone" dataKey="swapValuationPnL" stroke="#2DD4BF" strokeWidth={2} dot={false} name="스왑평가손익" />
                   <Line type="monotone" dataKey="totalPnL" stroke="#10B981" strokeWidth={4} dot={false} name="Total Return (합계)" />
                 </LineChart>
               </ResponsiveContainer>}

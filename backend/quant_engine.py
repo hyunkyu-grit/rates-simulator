@@ -26,6 +26,12 @@ from datetime import date as _date, timedelta
 from typing import Callable, Optional
 from scipy.optimize import brentq
 
+try:
+    import holidays as _hols_lib
+    _KR_HOLIDAYS = _hols_lib.KR(years=range(2020, 2035))
+except ImportError:
+    _KR_HOLIDAYS = set()
+
 # ── KRD 테너 정의 ─────────────────────────────────────────────────────────────
 # 6Y/8Y/9Y 포함: par curve가 연 단위로 6Y~10Y 노드를 전부 개별로 갖고 있는 경우
 # (이 프로젝트가 다루는 실제 파일들이 그렇다), 이 노드들을 건드리는 KRD 버킷이
@@ -78,24 +84,60 @@ def _inject_short_anchors(
 # 0. 영업일 조정 헬퍼 (주말 전용 — 한국 공휴일 없음)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _is_kr_business_day(d: _date) -> bool:
+    """d가 한국 영업일인지(주말 아님 + 공휴일 아님). _KR_HOLIDAYS는 모듈 로드 시
+    2020~2034년치를 미리 만들어둔 것이라 매 호출마다 holidays.KR()을 새로 만드는
+    비용이 없다 — 스케줄 생성 루프에서 대량 호출돼도 안전."""
+    return d.weekday() < 5 and d not in _KR_HOLIDAYS
+
+
 def _next_business_day(d: _date) -> _date:
-    """Sat → Mon (+2), Sun → Mon (+1), 평일은 그대로 (주말 전용 규칙)"""
-    wd = d.weekday()          # Mon=0 … Fri=4, Sat=5, Sun=6
-    if wd == 5:
-        return d + timedelta(days=2)
-    if wd == 6:
-        return d + timedelta(days=1)
-    return d
+    """d가 영업일(평일+한국 공휴일 아님)이 아니면 다음 영업일로 조정, 이미 영업일이면
+    그대로. 스케줄 생성(ModFol)용 — '주말만 보는' 예전 버전은 실제 공휴일(추석/성탄절
+    등)에 걸린 지급일을 못 미뤄서 실제 사내 스케줄과 하루 이상 어긋나는 문제가 있었다
+    (실측 확인: 9/25가 추석인 트레이드에서 재현)."""
+    nd = d
+    while not _is_kr_business_day(nd):
+        nd += timedelta(days=1)
+    return nd
 
 
 def _prev_business_day(d: _date) -> _date:
-    """Sat → Fri (-1), Sun → Fri (-2), 평일은 그대로"""
-    wd = d.weekday()
-    if wd == 5:
-        return d - timedelta(days=1)
-    if wd == 6:
-        return d - timedelta(days=2)
-    return d
+    """d가 영업일이 아니면 직전 영업일로 조정, 이미 영업일이면 그대로."""
+    pd = d
+    while not _is_kr_business_day(pd):
+        pd -= timedelta(days=1)
+    return pd
+
+
+def biz_day_ranks(base_date: _date, n: int) -> np.ndarray:
+    """base_date 기준 day=0..n 각 시점에서 '이미 지난 영업일 수(누적)'를 반환.
+
+    시나리오 램프(예: 269일에 걸쳐 30bp)를 이 배열로 정규화하면, 주말/공휴일에는
+    누적치가 늘지 않고 그대로 유지된다 — 캘린더 일수(day/N)로 나누면 주말에도
+    금리가 계속 움직인 것처럼 계산되어, 월요일에 "토+일+월 3일치"가 한꺼번에
+    반영되며 실제 P&L이 부풀어 보이는 문제가 있었다. 영업일 기준으로 나누면
+    월요일도 "그냥 다음 영업일 하루치"만 반영되어 이 왜곡이 사라진다.
+    """
+    ranks = np.zeros(n + 1, dtype=np.int64)
+    cnt = 0
+    for day in range(1, n + 1):
+        if _is_kr_business_day(base_date + timedelta(days=day)):
+            cnt += 1
+        ranks[day] = cnt
+    return ranks
+
+
+def next_kr_business_day(d: _date) -> _date:
+    """d의 다음 한국 영업일(주말+공휴일 제외, d 자신은 제외) — '결제일(T+1)' 계산용.
+
+    마켓 컨벤션: "N일자 NPV"를 요청받으면 실제로는 N일의 결제일(N의 다음
+    영업일)을 평가일(val_date)로 잡아 재평가한 값을 "N일자 값"으로 보고한다
+    (main.py의 next_kr_business_day와 동일 정의 — 여기 별도로 둔 이유는
+    quant_engine.py가 simulate_irs_path_fm 내부 일별 루프에서 자체적으로
+    이 변환을 적용해야 해서 main.py에 대한 의존성 없이 동작해야 하기 때문).
+    """
+    return _next_business_day(d + timedelta(days=1))
 
 
 def _modfol_bd(d: _date) -> _date:
@@ -260,7 +302,7 @@ def zero_rate(t: float, zc: np.ndarray) -> float:
 
 def forward_rate_simple(
     t1: float, t2: float, zc: np.ndarray,
-    df_fn: Callable[[float, np.ndarray], float] = df,
+    df_fn: Callable[[float, np.ndarray], float] = df_linear_rate,
 ) -> float:
     """
     Simple Forward Rate for period [t1, t2]:
@@ -336,7 +378,7 @@ def compute_irs_npv(
     float_freq: float = 0.25,        # 변동 레그 리셋 주기
     sim_date: Optional[_date] = None, # 영업일 조정용 기준일 (None이면 조정 생략)
     prev_pay_date: Optional[_date] = None, # 직전 실제 지급일 (Continuity 보장용)
-    df_fn: Callable[[float, np.ndarray], float] = df,  # 할인 보간법 (KRD 버킷 분해 전용 오버라이드)
+    df_fn: Callable[[float, np.ndarray], float] = df_linear_rate,  # 할인 보간법 (기본: linear-on-rate)
     pay_dates: Optional[list[_date]] = None,   # 실제 전체 지급일 스케줄 (IRS_Trade.pay_dates)
     accruals: Optional[list[float]] = None,    # 실제 전체 ACT/365 어큐럴 (IRS_Trade.accruals)
     as_of_date: Optional[_date] = None,        # 현금흐름 포함여부 판정 기준일 (기본값: sim_date)
@@ -521,7 +563,7 @@ def compute_irs_pvbp(
     float_freq: float = 0.25,
     sim_date: Optional[_date] = None,
     prev_pay_date: Optional[_date] = None,
-    df_fn: Callable[[float, np.ndarray], float] = df,
+    df_fn: Callable[[float, np.ndarray], float] = df_linear_rate,
     pay_dates: Optional[list[_date]] = None,
     accruals: Optional[list[float]] = None,
 ) -> float:
@@ -810,6 +852,9 @@ def compute_irs_theta(
     fixed_freq: float = 0.25,
     float_freq: float = 0.25,
     base_date: Optional[_date] = None,
+    df_fn: Callable[[float, np.ndarray], float] = df_linear_rate,
+    pay_dates: Optional[list[_date]] = None,
+    accruals: Optional[list[float]] = None,
 ) -> float:
     """
     Spot Theta = NPV(t+1일) − NPV(t)   [커브 고정, 시간만 경과]
@@ -818,19 +863,47 @@ def compute_irs_theta(
       '할인율 언와인딩(Carry)' + '커브 롤다운(Roll-down)' 포함
 
     base_date를 전달하면 ACT/365 실일수 기준 스텁 계산 (simulate_irs_path_fm과 일치).
+
+    df_fn 기본값을 df_linear_rate로 변경(기존 log-linear-DF에서). KRX 원화 IRS
+    청산제도 설명자료(2019)의 "일별 무이표금리는 3개월 노드 사이 단순 선형보간"
+    규정과 일치시키기 위함 — log-linear-DF는 1D처럼 극단적으로 짧은 노드의 영향이
+    ln(DF)=-r·T가 T→0으로 소멸해 구조적으로 씻겨나가므로, 그 노드 근처 현금흐름의
+    롤다운/세타가 실제보다 작게 계산되는 문제가 있었다(실측: 차기지급일이 8~9일
+    남은 종목에서 세타가 약 21% 과소계상).
+
+    pay_dates/accruals(선택): 실제 스케줄을 알면 t_maturity/t_next_payment의
+    수동 1일 차감(DT) 없이 sim_date만 하루 미뤄서 정확하게 재평가한다(재구성
+    근사 없이 실제 지급일 기준 그대로 필터링되므로 더 정확함).
     """
-    DT = 1.0 / 365.0
     short_r      = current_float_rate_pct / 100.0
     par_anchored = _inject_short_anchors(par_rates, short_r)
     zc = bootstrap_zero_curve(par_anchored)
 
     tomorrow: Optional[_date] = base_date + timedelta(days=1) if base_date else None
 
+    # 마켓 컨벤션: "N일자 NPV"는 N의 결제일(다음 영업일) 기준으로 재평가한 값 —
+    # 세타 = NPV(t+1의 결제일) - NPV(t의 결제일), 커브는 동일하게 고정.
+    if pay_dates is not None and accruals is not None and base_date is not None:
+        npv_today = compute_irs_npv(
+            notional, fixed_rate_pct, direction, t_maturity,
+            t_next_payment, current_float_rate_pct, sector, zc,
+            fixed_freq, float_freq, sim_date=next_kr_business_day(base_date), df_fn=df_fn,
+            pay_dates=pay_dates, accruals=accruals,
+        )
+        npv_tomorrow = compute_irs_npv(
+            notional, fixed_rate_pct, direction, t_maturity,
+            t_next_payment, current_float_rate_pct, sector, zc,
+            fixed_freq, float_freq, sim_date=next_kr_business_day(tomorrow), df_fn=df_fn,
+            pay_dates=pay_dates, accruals=accruals,
+        )
+        return npv_tomorrow - npv_today
+
+    DT = 1.0 / 365.0
     npv_today = compute_irs_npv(
         notional, fixed_rate_pct, direction, t_maturity,
         t_next_payment, current_float_rate_pct, sector, zc,
         fixed_freq, float_freq,
-        sim_date=base_date,
+        sim_date=(next_kr_business_day(base_date) if base_date else None), df_fn=df_fn,
     )
     # 내일: 만기/지급일 각 1일 앞당김
     npv_tomorrow = compute_irs_npv(
@@ -839,7 +912,7 @@ def compute_irs_theta(
         max(t_next_payment - DT, DT),   # 최소 1일 잔존
         current_float_rate_pct, sector, zc,
         fixed_freq, float_freq,
-        sim_date=tomorrow,
+        sim_date=(next_kr_business_day(tomorrow) if tomorrow else None), df_fn=df_fn,
     )
     theta = npv_tomorrow - npv_today
     return theta
@@ -879,7 +952,12 @@ class IRS_Trade:
         fixed_freq: float = 0.25,
         float_freq: float = 0.25,
     ) -> None:
-        self.start_date     = start_date
+        # start_date를 영업일로 보정(_next_business_day는 이미 영업일이면 그대로 반환하는
+        # idempotent 함수라 안전하다). 호출측이 "최초거래일+1(캘린더일)"처럼 순수 T+1을
+        # 앵커로 넘길 때, 그 T+1이 하필 공휴일(예: 성탄절 다음날 거래 → T+1=성탄절)이면
+        # 실제 효력발생일은 그다음 영업일로 밀려야 한다 — 실측 확인: 이 보정이 없으면
+        # 이후 전체 지급일이 하루씩 밀려서 실제 파일의 "차기지급일자"와 어긋난다.
+        self.start_date     = _next_business_day(start_date)
         self.maturity_date  = maturity_date
         self.fixed_rate_pct = fixed_rate_pct
         self.direction      = direction
@@ -935,6 +1013,7 @@ class IRS_Trade:
         val_date: _date,
         zc: np.ndarray,
         current_float_rate_pct: float,
+        df_fn: Callable[[float, np.ndarray], float] = df_linear_rate,
     ) -> float:
         """val_date 기준 Full Revaluation NPV.
 
@@ -943,6 +1022,13 @@ class IRS_Trade:
           Float Leg
             현재 스텁: N × current_float × cur_accrual × DF(t_next)   (확정 픽싱)
             미래 스텁: N × fwd(t_s, t_e) × accrual_i × DF(t_e)        (포워드 투영)
+
+        df_fn 기본값 df_linear_rate(linear-on-rate): KRW CD IRS 전 구간의 공식
+        보간법을 linear-on-rate로 통일하기로 한 결정에 따름(KRX 청산제도
+        설명자료 2019 — "일별 무이표금리는 3개월 노드 사이 단순 선형보간").
+        이전에는 df()(log-linear-on-DF)가 하드코딩되어 있어, 이 메서드를 쓰는
+        simulate_irs_path_fm/대시보드 시나리오 시뮬레이션 경로만 나머지 엔진
+        (compute_irs_pvbp/krd_map/theta)과 다른 보간법을 쓰는 불일치가 있었다.
         """
         fixed_rate  = self.fixed_rate_pct / 100.0
         float_rate0 = current_float_rate_pct / 100.0
@@ -959,22 +1045,22 @@ class IRS_Trade:
         fixed_pv = 0.0
         for i in rem:
             t_pay    = (self.pay_dates[i] - val_date).days / 365.0
-            fixed_pv += self.notional * fixed_rate * self.accruals[i] * df(t_pay, zc)
+            fixed_pv += self.notional * fixed_rate * self.accruals[i] * df_fn(t_pay, zc)
 
-        float_pv = self.notional * float_rate0 * cur_accrual * df(t_next, zc)
+        float_pv = self.notional * float_rate0 * cur_accrual * df_fn(t_next, zc)
 
         if is_ois:
             t_s = t_next
             for i in rem[1:]:
                 t_e       = (self.pay_dates[i] - val_date).days / 365.0
-                float_pv += self.notional * (df(t_s, zc) - df(t_e, zc))
+                float_pv += self.notional * (df_fn(t_s, zc) - df_fn(t_e, zc))
                 t_s       = t_e
         else:
             t_s = t_next
             for i in rem[1:]:
                 t_e       = (self.pay_dates[i] - val_date).days / 365.0
-                fwd       = forward_rate_simple(t_s, t_e, zc)
-                float_pv += self.notional * fwd * self.accruals[i] * df(t_e, zc)
+                fwd       = forward_rate_simple(t_s, t_e, zc, df_fn=df_fn)
+                float_pv += self.notional * fwd * self.accruals[i] * df_fn(t_e, zc)
                 t_s       = t_e
 
         return self.direction * (fixed_pv - float_pv)
@@ -1068,6 +1154,15 @@ def simulate_irs_path_fm(
         except Exception:
             pass
 
+    # 램프 충격을 영업일 기준으로 정규화(주말 skip) — biz_day_ranks 참고
+    _biz_ranks: Optional[np.ndarray] = biz_day_ranks(_base_date, days_to_simulate) if _base_date else None
+    _biz_total = int(_biz_ranks[-1]) if _biz_ranks is not None and _biz_ranks[-1] > 0 else max(days_to_simulate, 1)
+
+    def _ramp_factor(day: int) -> float:
+        if _biz_ranks is not None:
+            return float(_biz_ranks[min(day, len(_biz_ranks) - 1)]) / _biz_total
+        return day / max(days_to_simulate, 1)
+
     if current_float_rate_pct <= 0.0:
         current_float_rate_pct = forward_rate_simple(0.0, float_freq, zc_base) * 100.0
 
@@ -1106,12 +1201,30 @@ def simulate_irs_path_fm(
         )
 
     # ── Day 0 PVBP 및 기준 NPV ────────────────────────────────────────────────
+    # 마켓 컨벤션: "N일자 NPV"는 N의 결제일(다음 영업일) 기준으로 재평가한 값을
+    # 보고한다 — 실제 평가에 쓰이는 val_date는 base_date 그대로가 아니라
+    # next_kr_business_day(base_date)로 한 번 밀어야 한다.
     if _trade is not None and _base_date is not None:
+        _settle0 = next_kr_business_day(_base_date)
+        # base_date와 settle0 사이에 실제 지급일(리픽싱)이 끼어 있으면, 그 구간의 변동금리는
+        # 파일에 박힌 옛 확정금리가 아니라 포워드금리로 롤오버해야 한다(일별 루프의 리픽싱
+        # 감지와 동일 원칙). 안 그러면 그 지급일과 settle0이 겹치는 종목에서 Day0→Day1 사이에
+        # 시장변동 없이도 "옛 확정금리 → 포워드금리"로 전환되며 인위적인 Ghost Jump가 생긴다
+        # (실측: 3/25에 지급일이 걸리는 종목에서 시장변동 0인데도 NPV가 약 7,370만원 점프).
+        _rolled_pd0 = [pd for pd in _trade.pay_dates if _base_date < pd <= _settle0]
+        _flt0_base = current_float_rate_pct
+        _flt0_full = current_float_rate_pct
+        if _rolled_pd0:
+            _rem0 = [pd for pd in _trade.pay_dates if pd > _settle0]
+            if _rem0:
+                _t_nn0 = max((_rem0[0] - _settle0).days / 365.0, DT)
+                _flt0_base = forward_rate_simple(0.0, _t_nn0, zc_base) * 100.0
+                _flt0_full = forward_rate_simple(0.0, _t_nn0, _zc_full) * 100.0
         daily_pvbp[0] = -(
-            _trade.compute_npv(_base_date, _zc_full, current_float_rate_pct)
-            - _trade.compute_npv(_base_date, zc_base, current_float_rate_pct)
+            _trade.compute_npv(_settle0, _zc_full, _flt0_full)
+            - _trade.compute_npv(_settle0, zc_base, _flt0_base)
         )
-        npv_b_prev = _trade.compute_npv(_base_date, zc_base, current_float_rate_pct)
+        npv_b_prev = _trade.compute_npv(_settle0, zc_base, _flt0_base)
     else:
         _t0 = max(t_next_payment, DT)
         daily_pvbp[0] = -(
@@ -1124,7 +1237,22 @@ def simulate_irs_path_fm(
                                       current_float_rate_pct, sector, zc_base, fixed_freq, float_freq)
 
     npv_s_initial = npv_b_prev
-    flt_s = flt_b = current_float_rate_pct
+    if _trade is not None and _base_date is not None:
+        # 루프 진입 시 flt_s/flt_b는 Day0 베이스라인이 실제로 사용한(롤오버 여부 반영된)
+        # 금리와 일치해야 한다 — 안 그러면 Day0→Day1 사이에 "베이스라인은 롤오버된 금리,
+        # 루프 첫 스텝은 옛 금리"로 어긋나며 또 다른 Ghost Jump가 생긴다.
+        # 단, 반드시 zc_base 기준(_flt0_base)으로만 통일할 것 — _flt0_full은 daily_pvbp[0]
+        # 전용(완전충격 커브 _zc_full=factor 1.0 기준)이라, 이걸 flt_s에 쓰면 "커브는 day1의
+        # 아주 작은 램프(factor≈day/N)로 할인하면서 금리는 완전충격 상태"라는 모순이 생겨
+        # 시나리오 충격이 미미해도 거액의 유령 손익이 발생한다(실측 확인: 400억 종목에서
+        # 0.16bp 충격에 약 3천만원 튐 — flt_s를 _flt0_base로 통일 후 정상 크기로 복귀).
+        # day0/settle0 시점엔 shocked/base 시나리오가 아직 갈라지지 않았으므로(factor≈0)
+        # 둘 다 동일한 unshocked 기준 금리에서 출발하는 게 맞다.
+        flt_s = flt_b = _flt0_base
+        _prev_settle_d: Optional[_date] = _settle0
+    else:
+        flt_s = flt_b = current_float_rate_pct
+        _prev_settle_d = None
     cum_cf_s = cum_cf_b = 0.0
     _is_pay  = (direction == -1)
 
@@ -1170,7 +1298,7 @@ def simulate_irs_path_fm(
             flt_s_old    = flt_s
             flt_b_old    = flt_b
 
-            factor = (day / max(days_to_simulate, 1)) if shock_type == "ramp" else 1.0
+            factor = _ramp_factor(day) if shock_type == "ramp" else 1.0
             if _bok_evts_fm:
                 # BOK 계단식: t≤3M=100%, 3M<t<1Y=선형 소멸, t≥1Y=IRS ramp만
                 _bok_cum = _cum_bok_fm(day)
@@ -1198,29 +1326,38 @@ def simulate_irs_path_fm(
 
             # ━━━ [OOP 경로] IRS_Trade 스케줄 기반 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
             if _trade is not None and val_date is not None:
-
-                # 리픽싱 감지: O(1) set 조회 (달력 정확 일치)
-                if val_date in _trade._pay_date_set:
-                    _pay_idx    = _trade.pay_dates.index(val_date)
+                # NPV 재평가는 그날의 결제일(다음 영업일)로 한 번 밀어서 계산한다(마켓
+                # 컨벤션). 리픽싱/정산 판정도 반드시 "같은 결제일 기준"으로 해야 한다 —
+                # 판정 기준일(val_date)과 평가 기준일(_settle_d)이 다르면, 지급일이 그
+                # 사이(val_date, _settle_d]에 낀 날 그 현금흐름이 NPV 적분에서는 빠지는데
+                # cum_cf엔 아직 안 잡히는 "1일 공백"이 생겨 시장변동 없이도 거액이 사라졌다
+                # 나타나는 Ghost Jump가 발생한다(실측 확인). 그래서 직전 결제일
+                # (_prev_settle_d)부터 이번 결제일(_settle_d)까지의 구간으로 지급일을
+                # 판정해 정산과 포워드금리 롤오버를 동시에 처리한다.
+                _settle_d = next_kr_business_day(val_date)
+                _due_pd = [pd for pd in _trade.pay_dates if _prev_settle_d < pd <= _settle_d]
+                for _pd in _due_pd:
+                    _pay_idx    = _trade.pay_dates.index(_pd)
                     _settle_acc = _trade.accruals[_pay_idx]   # 사전확정 기간 어큐럴
 
-                    _net_s       = (flt_s_old - fixed_rate_pct) if _is_pay else (fixed_rate_pct - flt_s_old)
-                    settled_cf_s = notional * (_net_s / 100.0) * _settle_acc
-                    cum_cf_s    += settled_cf_s
+                    _net_s        = (flt_s_old - fixed_rate_pct) if _is_pay else (fixed_rate_pct - flt_s_old)
+                    settled_cf_s += notional * (_net_s / 100.0) * _settle_acc
 
-                    _net_b       = (flt_b_old - fixed_rate_pct) if _is_pay else (fixed_rate_pct - flt_b_old)
-                    settled_cf_b = notional * (_net_b / 100.0) * _settle_acc
-                    cum_cf_b    += settled_cf_b
+                    _net_b        = (flt_b_old - fixed_rate_pct) if _is_pay else (fixed_rate_pct - flt_b_old)
+                    settled_cf_b += notional * (_net_b / 100.0) * _settle_acc
 
-                    # 다음 기간 포워드금리 픽싱 (남은 지급일이 있을 때만)
-                    _rem_after = [pd for pd in _trade.pay_dates if pd > val_date]
+                    # 다음 기간 포워드금리 픽싱(남은 지급일이 있을 때만) — 평가 기준일인
+                    # _settle_d를 "지금"으로 두고 그 시점 기준 포워드금리를 뽑는다.
+                    _rem_after = [pd for pd in _trade.pay_dates if pd > _settle_d]
                     if _rem_after:
-                        _t_nn  = max((_rem_after[0] - val_date).days / 365.0, DT)
+                        _t_nn  = max((_rem_after[0] - _settle_d).days / 365.0, DT)
                         flt_s  = forward_rate_simple(0.0, _t_nn, zc_s)   * 100.0
                         flt_b  = forward_rate_simple(0.0, _t_nn, zc_base) * 100.0
+                cum_cf_s += settled_cf_s
+                cum_cf_b += settled_cf_b
 
-                # 만기 도래: 마지막 지급일(= 만기) 이상이면 종료
-                if val_date >= _trade.pay_dates[-1]:
+                # 만기 도래: 결제일이 마지막 지급일(= 만기) 이상이면 종료
+                if _settle_d >= _trade.pay_dates[-1]:
                     mtm_pnl[day:]    = (0.0 - npv_s_initial) + cum_cf_s
                     daily_pvbp[day]  = daily_carry[day] = 0.0
                     daily_npv_s[day] = daily_npv_b[day] = 0.0
@@ -1244,9 +1381,10 @@ def simulate_irs_path_fm(
                     break
 
                 # Full Revaluation (만기 전)
-                npv_s  = _trade.compute_npv(val_date, zc_s,    flt_s)
-                npv_b  = _trade.compute_npv(val_date, zc_base, flt_b)
-                npv_s1 = _trade.compute_npv(val_date, zc_s1,   flt_s)
+                npv_s  = _trade.compute_npv(_settle_d, zc_s,    flt_s)
+                npv_b  = _trade.compute_npv(_settle_d, zc_base, flt_b)
+                npv_s1 = _trade.compute_npv(_settle_d, zc_s1,   flt_s)
+                _prev_settle_d = _settle_d
 
             # ━━━ [레거시 경로] t_nxt 롤오프 기반 (극단적 폴백) ━━━━━━━━━━━━━━
             else:

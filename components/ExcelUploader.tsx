@@ -6,7 +6,7 @@ import { differenceInDays } from 'date-fns';
 
 interface ExcelUploaderProps {
   onDataLoaded: (data: any[]) => void;
-  onParRatesLoaded?: (parRates: { t: number; rate: number; maturityDate?: string }[]) => void;
+  onParRatesLoaded?: (parRates: { t: number; rate: number; maturityDate?: string; tenor?: string }[]) => void;
   baseDate?: string;
 }
 
@@ -244,7 +244,7 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
           });
 
           // 2. IRS Par Rate 시트 파싱
-          let irsParRates: { t: number; rate: number; maturityDate?: string }[] = [];
+          let irsParRates: { t: number; rate: number; maturityDate?: string; tenor?: string }[] = [];
           const parRateSheetName = wb.SheetNames.find(
             n => n.toLowerCase().includes('par rate') || n.toLowerCase().includes('zero curve')
           );
@@ -255,10 +255,13 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
               const tenorKey = keys.find(k => String(k).includes('테너') || String(k).includes('연물')) || keys[0];
               const rateKey  = keys.find(k => String(k).includes('당일') || String(k).includes('mid') || String(k).includes('금리') || String(k).toLowerCase().includes('rate'));
               const matKey   = keys.find(k => String(k).includes('만기'));
-              const t = parseTenorToYears(String(row[tenorKey] || ''));
+              const tenorRaw = String(row[tenorKey] || '').trim();
+              const t = parseTenorToYears(tenorRaw);
               const rate = rateKey ? Number(row[rateKey]) / 100 : 0;
               // '만기' 열이 있으면 실제 달력 만기일(휴일 이월 등이 이미 반영된 값)을 함께 전달
-              // → 백엔드 부트스트랩이 라벨 T(0.25/1.5/…) 대신 실제 만기 기준 T를 사용하도록 함
+              // → 백엔드 부트스트랩이 라벨 T(0.25/1.5/…) 대신 실제 만기 기준 T를 사용하도록 함.
+              // '만기' 열이 없으면(v5 포맷처럼 테너/금리만 있는 경우) 테너 라벨(tenor)을
+              // 그대로 보내서, 백엔드가 평가일+테너로 실제 만기일을 직접 계산하게 한다.
               let maturityDate: string | undefined;
               if (matKey && row[matKey]) {
                 const d = parseExcelDate(row[matKey]);
@@ -266,7 +269,7 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
                   maturityDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
                 }
               }
-              return { t, rate, maturityDate };
+              return { t, rate, maturityDate, tenor: tenorRaw || undefined };
             }).filter(item => item.t > 0 && !isNaN(item.rate));
             if (onParRatesLoaded) onParRatesLoaded(irsParRates);
           }
@@ -311,9 +314,23 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
 
               const irsMaturityStr = `${maturityDate.getFullYear()}-${String(maturityDate.getMonth()+1).padStart(2,'0')}-${String(maturityDate.getDate()).padStart(2,'0')}`;
 
-              // 시작일: 종목명에 내재된 진짜 최초 시작일을 우선 사용(롤링 종목의
-              // '시작일' 컬럼 오염 방지), 파싱 실패 시에만 파일의 '시작일' 컬럼으로 폴백
+              // 시작일: '최초거래일 + 1일'(거래체결일 익일 = 계약상 효력발생일)을 최우선
+              // 앵커로 사용한다. 파일의 '시작일' 컬럼과 종목명에 내재된 날짜는 롤링
+              // 종목(이미 리셋을 거친 종목)의 경우 원래 계약 시작일이 아니라 '현재
+              // 이자구간의 시작일'로 갱신되어 있을 수 있어(사내 시스템이 매 분기 롤링),
+              // 이걸 스케줄 앵커로 쓰면 그 뒤 지급일이 하루 정도씩 밀린다(백엔드에서 실측
+              // 확인). 반면 '최초거래일'은 거래 원장에서 절대 갱신되지 않는 고정값이라
+              // 가장 신뢰할 수 있는 앵커 — 종목명 파싱(부차적 폴백)보다도 우선한다.
               const nameStartDate = parseNameStartDate(String(row['종목명'] || ''));
+              let tradeDatePlus1Str: string | undefined;
+              if (row['최초거래일']) {
+                const td = parseExcelDate(row['최초거래일']);
+                if (!isNaN(td.getTime())) {
+                  const eff = new Date(td);
+                  eff.setDate(eff.getDate() + 1);
+                  tradeDatePlus1Str = `${eff.getFullYear()}-${String(eff.getMonth() + 1).padStart(2, '0')}-${String(eff.getDate()).padStart(2, '0')}`;
+                }
+              }
               let fileStartDateStr: string | undefined;
               if (row['시작일']) {
                 const sd = parseExcelDate(row['시작일']);
@@ -321,7 +338,7 @@ export default function ExcelUploader({ onDataLoaded, onParRatesLoaded, baseDate
                   fileStartDateStr = `${sd.getFullYear()}-${String(sd.getMonth() + 1).padStart(2, '0')}-${String(sd.getDate()).padStart(2, '0')}`;
                 }
               }
-              const startDate = nameStartDate || fileStartDateStr;
+              const startDate = tradeDatePlus1Str || nameStartDate || fileStartDateStr;
 
               return {
                 id: `irs-${index}`,

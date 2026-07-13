@@ -6,7 +6,7 @@ export const usePortfolioMetrics = (
   shockCurves: ShockCurves | null,
   fundingRate: number,
   baseDate: string,
-  irsParRates: { t: number; rate: number; maturityDate?: string }[] = []
+  irsParRates: { t: number; rate: number; maturityDate?: string; tenor?: string }[] = []
 ) => {
   const [pvbpSensitivity, setPvbpSensitivity] = useState<PVBPSensitivity[]>([]);
   const [bookDailyPnLs, setBookDailyPnLs] = useState<BookDailyPnL[]>([]);

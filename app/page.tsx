@@ -17,7 +17,7 @@ export default function PortfolioDashboard() {
   const [fundingRate, setFundingRate] = useState<number>(0.0420);
   const [dailyShockCurves, setDailyShockCurves] = useState<ShockCurves>({ bondCurves: {}, swapCurve: [] });
   const [activeTab, setActiveTab] = useState<'dashboard' | 'scenario'>('dashboard');
-  const [irsParRates, setIrsParRates] = useState<{ t: number; rate: number; maturityDate?: string }[]>([]);
+  const [irsParRates, setIrsParRates] = useState<{ t: number; rate: number; maturityDate?: string; tenor?: string }[]>([]);
 
   const { pvbpSensitivity, bookDailyPnLs, positionSummaries, calculateScenarioPnL, setMetrics } = usePortfolioMetrics(positions, dailyShockCurves, fundingRate, baseDate, irsParRates);
 
