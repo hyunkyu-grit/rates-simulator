@@ -1,0 +1,171 @@
+/* ============================================================
+   INSTITUTIONAL DARK — SINGLE THEME, NO TOGGLE
+   Palantir Foundry / Goldman Sachs Marquee dialect
+   Accent: Marquee Blue #3B82F6 (DESIGN.md §color), alpha-modulated
+   ============================================================ */
+:root {
+  /* ── Backgrounds: Blueprint Dark Gray ── */
+  --bg-base:      #293742;   /* Main Background (Dark Gray 4)      */
+  --bg-surface:   #202B33;   /* Panels / Sidebar (Dark Gray 5)     */
+  --bg-raised:    #30404D;   /* Cards / Overlays (Dark Gray 3)     */
+  --bg-overlay:   #30404D;   /* inputs, hover rows, dropdowns      */
+  --bg-header:    #202B33;   /* top bar                            */
+
+  /* ── Foreground ── */
+  --fg-primary:   #F5F8FA;
+  --fg-secondary: #C8D1D9;
+  --fg-muted:     #8A9BA8;
+  --fg-dim:       #5C7080;
+
+  /* ── Structural borders ── */
+  --border-dim:    rgba(16, 22, 26, 0.15);
+  --border-subtle: rgba(16, 22, 26, 0.30);
+  --border-strong: rgba(16, 22, 26, 0.50);
+
+  /* ── Error / destructive semantic (S12) — NOT directional ──
+     Red survives ONLY for errors, validation failures, and destructive
+     affordances. Signed/directional values use the Jade/Berry pair
+     (--chart-pnl-*) exclusively — owner lockdown, S12. */
+  --sem-danger:      #DB3737; /* Blueprint Intent.DANGER */
+  --sem-danger-soft: rgba(219, 55, 55, 0.15);
+
+  /* RETIRED (integration v3): --sem-positive/--sem-negative and their softs
+     are DELETED — the s12 deprecated aliases existed only for the then-live
+     s11 simulation slice, which is now migrated to --chart-pnl-* (signed) /
+     --sem-danger (errors). The lockdown guard fails ANY reappearance. */
+
+  /* ── Accent: Marquee Blue (DESIGN.md §color is the source of truth —
+        owner decision, Session 5; was Blueprint Intent.PRIMARY #137CBD) ── */
+  --accent:       #3B82F6;
+  --accent-dim:   rgba(59, 130, 246, 0.60);
+  --accent-soft:  rgba(59, 130, 246, 0.15);
+  --accent-ghost: rgba(59, 130, 246, 0.07);
+
+  /* Heatmap / volume density scale: alpha modulation of the accent */
+  --heat-5: rgba(59, 130, 246, 0.90);
+  --heat-4: rgba(59, 130, 246, 0.65);
+  --heat-3: rgba(59, 130, 246, 0.42);
+  --heat-2: rgba(59, 130, 246, 0.22);
+  --heat-1: rgba(59, 130, 246, 0.08);
+
+  /* ── Chart Accent Colors ── */
+  --chart-ocean: #2B95D6;
+  --chart-aqua:  #91CCF1;
+  --chart-purple: #8A9BA8;
+  --chart-tangerine: #D9822B;
+  /* S12: renamed from --chart-berry — this legacy red accent was never the
+     MS Berry family, and the old name collided with the locked Berry
+     semantic. (The simulation slice's resolveCssVar("--chart-berry",
+     "#E75353") falls back to this same hex until integration.) */
+  --chart-scarlet: #E75353;
+
+  /* ============================================================
+     MASTER CHART PALETTE — Morgan Stanley 2022 accessibility system
+     (hue × 20%-luminance-step). Charting surfaces ONLY; non-chart UI
+     keeps the semantic tokens above. See DESIGN.md §2 "Chart Palette".
+     Components must never reference the raw --ms-* layer directly —
+     always go through the semantic --chart-* tokens below (mirrored
+     for canvas in src/lib/chart-colors.ts).
+     ============================================================ */
+
+  /* Raw palette constants (subset actually used) */
+  --ms-blue: #187ABA;        --ms-blue-80: #4695C8;
+  --ms-blue-40: #A3CAE3;     --ms-blue-20: #D1E4F1;
+  --ms-navy-80: #335574;     --ms-navy-40: #99AAB9;   --ms-navy-20: #CCD5DC;
+  --ms-aqua: #4CCACD;        --ms-aqua-60: #94DFE1;
+  --ms-jade: #3EB661;        --ms-jade-80: #65C581;   --ms-jade-40: #B2E2C0;
+  --ms-purple-40: #C2ADEB;
+  --ms-berry: #D3086F;       --ms-berry-80: #DC398C;  --ms-berry-40: #ED9CC5;
+  --ms-tangerine-80: #FB9B63;
+
+  /* Sector — global fixed mapping, identical in every view.
+     OWNER CONSTRAINT: sector hues are restricted to the cool family
+     (Blue / Navy / Aqua), differentiated by luminance and saturation.
+     Jade/Berry (P&L) are the only non-cool hues on any chart with sectors. */
+  --chart-sector-ktb:      var(--ms-blue);      /* 국고채 — mid, saturated */
+  --chart-sector-msb:      var(--ms-navy-40);   /* 통안채 — light, desaturated */
+  --chart-sector-agency:   var(--ms-aqua);      /* 공사채 — bright, saturated */
+  --chart-sector-specbank: var(--ms-navy-80);   /* 특은채 — dark (LARGE FILLS ONLY:
+       contrast vs --bg-surface ≈ 2.2:1, below the 3:1 gate. Sanctioned for
+       stacked-bar slices where neighboring slices form the effective
+       background; never lines, markers, or text. See DESIGN.md caveat. */
+  --chart-sector-combank:  var(--ms-blue-80);   /* 시은채 — mid */
+  --chart-sector-cardcap:  var(--ms-aqua-60);   /* 여전채 — very light cyan */
+  --chart-sector-corp:     var(--ms-navy-20);   /* 회사채 — near-white, desaturated */
+
+  /* Maturity ramp — single-hue luminance ramp, longer = lighter */
+  --chart-maturity-short: var(--ms-blue);      /* 단기 <1Y  */
+  --chart-maturity-mid:   var(--ms-blue-80);   /* 중기 1~3Y */
+  --chart-maturity-long:  var(--ms-blue-40);   /* 장기 ≥3Y  */
+
+  /* P&L semantics — the universal signed/directional pair (S12 lockdown:
+     Jade/Berry replaced green/red EVERYWHERE, and the hue families are
+     locked to signed semantics exclusively — never sectors, series identity,
+     or non-signed ramps. Guard: scripts/check_semantic_color_lockdown). */
+  --chart-pnl-pos:      var(--ms-jade-80);   /* lines, markers, small text */
+  --chart-pnl-pos-fill: var(--ms-jade-40);   /* area fills, low opacity */
+  --chart-pnl-neg:      var(--ms-berry-80);  /* lines, markers, small text */
+  --chart-pnl-neg-fill: var(--ms-berry-40);
+  /* Note: solid --ms-jade / --ms-berry are permitted only for bold elements
+     (thick lines, large chips); -80 steps are the default for contrast on dark. */
+
+  /* Signed-sensitivity heat ramps (S10) — DV01/PVBP/KRD heatmap CELL FILLS.
+     Berry = negative, Jade = positive (the reserved P&L hue families), applied
+     as alpha steps over the dark surface — stronger magnitude → stronger step.
+     Steps live in src/lib/chart-colors.ts (HEAT_ALPHA_STEPS × these bases);
+     cell TEXT is fixed white on every step, and the strongest step is clamped
+     so white text keeps ≥3:1 on the composited fill
+     (gate: scripts/check_heat_ramp_contrast.test.ts). */
+  --chart-heat-pos:  var(--ms-jade-80);
+  --chart-heat-neg:  var(--ms-berry-80);
+  --chart-heat-text: #FFFFFF;
+
+  /* Simulation series — composite hierarchy: total emphasized, components
+     subdued. S12: carry moved Jade-80 → Aqua (Jade/Berry lockdown revoked
+     the old carry exception; no sectors appear on the Simulation chart). */
+  --chart-series-total:     var(--ms-blue-20);       /* 합계, line width 3 */
+  --chart-series-mtm:       var(--ms-blue-80);
+  --chart-series-carry:     var(--ms-aqua);
+  --chart-series-swaptheta: var(--ms-purple-40);
+  --chart-series-swapmtm:   var(--ms-tangerine-80);
+
+  /* ── Typography (Fixed rem-scale for accessibility) ── */
+  --font-ui:   'Inter', system-ui, sans-serif;
+  /* Numerics font unification: retired the separate JetBrains Mono numeric
+     face in favor of Inter everywhere, with font-variant-numeric: tabular-nums
+     (already set alongside every var(--font-mono) call site) doing the
+     digit-alignment work Mono used to. Kept this token name/indirection so
+     every existing call site (AG Grid cellStyle, .num/.mono-text) repoints
+     to Inter without a call-site-by-call-site rename. */
+  --font-mono: var(--font-ui);
+
+  /* Based on 16px = 1rem */
+  --text-xs:  0.75rem;   /* 12px: axis ticks, micro labels   */
+  --text-sm:  0.875rem;  /* 14px: grid cells, body           */
+  --text-md:  1rem;      /* 16px: panel headers              */
+  --text-lg:  1.125rem;  /* 18px: section titles             */
+  --text-xl:  1.5rem;    /* 24px: KPI sub-values             */
+  --text-2xl: 2rem;      /* 32px: KPI primary display        */
+
+  /* Letter-spacing */
+  --tracking-tight: -0.02em;
+  --tracking-normal: 0em;
+  --tracking-wide: 0.05em;
+  --tracking-caps: 0.08em;
+
+  /* ── Geometry ── */
+  --radius:  0px;     /* global: no rounded edges   */
+  --row-h:   28px;    /* AG Grid row height         */
+
+  /* ── Legacy aliases for compatibility during migration ── */
+  --bg-primary:       var(--bg-base);
+  --bg-secondary:     var(--bg-surface);
+  --bg-tertiary:      var(--bg-raised);
+  --bg-elevated:      var(--bg-overlay);
+  --bg-header-dark:   var(--bg-header);
+  --border-subtle-old: var(--border-dim);
+  --sem-info:         var(--accent);
+  --sem-info-soft:    var(--accent-soft);
+  --sem-risk:         var(--accent);
+  --sem-risk-soft:    var(--accent-soft);
+}
