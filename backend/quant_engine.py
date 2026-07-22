@@ -22,9 +22,35 @@ IRS / OIS 정밀 프라이싱 엔진 (Full Revaluation)
 """
 
 import numpy as np
+import bisect
 from datetime import date as _date, timedelta
 from typing import Callable, Optional
 from scipy.optimize import brentq
+
+
+def _scalar_interp(x: float, xs, ys) -> float:
+    """np.interp(x, xs, ys, left=ys[0], right=ys[-1])와 수학적으로 동일한 스칼라
+    선형보간 — 순수 파이썬 bisect로 구현해 numpy 함수 호출 오버헤드(타입체크/
+    asarray 변환/디스패치)를 제거한다.
+
+    성능 배경: 시뮬레이션 1회 실행 시 이 보간이(부트스트랩 내부 _df_interp,
+    df/df_linear_rate 경유) 수천만 번 스칼라로 호출되는데, np.interp는 배열
+    입력을 전제로 설계되어 있어 스칼라 하나당 고정 오버헤드가 매우 크다
+    (프로파일링 실측: 같은 계산을 이 함수로 바꾸면 결과는 1e-12 이내로 동일,
+    호출당 오버헤드만 사라짐). xs는 오름차순 정렬 가정(부트스트랩이 항상
+    그렇게 쌓고, zc 배열도 항상 그렇게 정렬됨).
+    """
+    n = len(xs)
+    if n == 1 or x <= xs[0]:
+        return float(ys[0])
+    if x >= xs[-1]:
+        return float(ys[-1])
+    i = bisect.bisect_right(xs, x)
+    x0, x1 = xs[i - 1], xs[i]
+    if x1 == x0:
+        return float(ys[i - 1])
+    w = (x - x0) / (x1 - x0)
+    return float(ys[i - 1] + w * (ys[i] - ys[i - 1]))
 
 try:
     import holidays as _hols_lib
@@ -216,7 +242,7 @@ def bootstrap_zero_curve(par_rates: list[tuple[float, float]]) -> np.ndarray:
         의도적으로 분리되어 있음)."""
         if not zero_t:
             return float(np.exp(-pts[0][1] * max(t, 1e-12)))
-        r = float(np.interp(t, zero_t, zero_r, left=zero_r[0], right=zero_r[-1]))
+        r = _scalar_interp(t, zero_t, zero_r)
         return float(np.exp(-r * max(t, 1e-12)))
 
     for T, c in pts:
@@ -265,9 +291,7 @@ def df(t: float, zc: np.ndarray) -> float:
         return float(np.exp(-0.035 * t))
     # 각 노드의 ln(DF) = -r*T 를 계산 후 선형 보간 → log-linear on DF
     log_dfs = -(zc[:, 1] * zc[:, 0])          # -r·T at each node
-    log_df_t = float(np.interp(t, zc[:, 0], log_dfs,
-                                left=float(log_dfs[0]),
-                                right=float(log_dfs[-1])))
+    log_df_t = _scalar_interp(t, zc[:, 0], log_dfs)
     return float(np.exp(log_df_t))
 
 
@@ -287,7 +311,7 @@ def df_linear_rate(t: float, zc: np.ndarray) -> float:
         return 1.0
     if zc is None or len(zc) == 0:
         return float(np.exp(-0.035 * t))
-    r = float(np.interp(t, zc[:, 0], zc[:, 1], left=float(zc[0, 1]), right=float(zc[-1, 1])))
+    r = _scalar_interp(t, zc[:, 0], zc[:, 1])
     return float(np.exp(-r * t))
 
 
@@ -874,6 +898,15 @@ def compute_irs_theta(
     pay_dates/accruals(선택): 실제 스케줄을 알면 t_maturity/t_next_payment의
     수동 1일 차감(DT) 없이 sim_date만 하루 미뤄서 정확하게 재평가한다(재구성
     근사 없이 실제 지급일 기준 그대로 필터링되므로 더 정확함).
+
+    정산 현금흐름 넷팅(중요): 결제일이 지급일(리픽싱 또는 만기)을 정확히
+    지나가는 경우, 그 구간의 장부가치는 이자락 규정에 따라 0으로 꺼지지만
+    "동시에" 그만큼의 현금이 실제로 정산되어 나간다. 이 현금흐름을 순수 NPV
+    변화에 더해 넣지 않으면, 장부가치 소멸분(수백만~수억 원)이 통째로 "세타"로
+    잡혀서 실제 1일치 캐리+롤다운과는 무관한 거액이 나온다(실측 확인: 만기 이틀
+    전 종목에서 세타가 +2.18억으로 왜곡). simulate_irs_path_fm의 일별 손익
+    대사(irs_fm_mtm_theta)는 이미 정산CF를 순수 NPV변화에 합쳐서 이 왜곡이
+    없으므로, 이 함수도 동일하게 넷팅해 두 리포팅 경로의 세타 정의를 일치시킨다.
     """
     short_r      = current_float_rate_pct / 100.0
     par_anchored = _inject_short_anchors(par_rates, short_r)
@@ -884,19 +917,42 @@ def compute_irs_theta(
     # 마켓 컨벤션: "N일자 NPV"는 N의 결제일(다음 영업일) 기준으로 재평가한 값 —
     # 세타 = NPV(t+1의 결제일) - NPV(t의 결제일), 커브는 동일하게 고정.
     if pay_dates is not None and accruals is not None and base_date is not None:
+        _settle_today    = next_kr_business_day(base_date)
+        _settle_tomorrow = next_kr_business_day(tomorrow)
+
+        # 결제일 구간(_settle_today, _settle_tomorrow]에 지급일(리픽싱/만기)이 걸리면:
+        # ① 그 정산CF를 순수 NPV 변화에 합산 ② 내일(tomorrow) 시점의 "현재 스텁"은
+        # 이미 롤된 다음 구간이므로, 그 구간의 변동금리를 새 포워드금리로 재계산해야
+        # 한다 — 안 그러면 simulate_irs_path_fm에서 고쳤던 것과 같은 "할인은 롤 이후
+        # 상태인데 금리는 롤 이전 상태" 모순이 재발한다(실측: 리픽싱 겹친 4개 종목에서
+        # 세타가 최대 625만원까지 어긋남).
+        _is_pay = (direction == -1)
+        _settled_cf = 0.0
+        _flt_tomorrow = current_float_rate_pct
+        _due = [pd for pd in pay_dates if _settle_today < pd <= _settle_tomorrow]
+        if _due:
+            for _pd in _due:
+                _acc = accruals[pay_dates.index(_pd)]
+                _net_rate = (current_float_rate_pct - fixed_rate_pct) if _is_pay else (fixed_rate_pct - current_float_rate_pct)
+                _settled_cf += notional * (_net_rate / 100.0) * _acc
+            _rem_after = [pd for pd in pay_dates if pd > _settle_tomorrow]
+            if _rem_after:
+                _t_nn = max((_rem_after[0] - _settle_tomorrow).days / 365.0, 1.0 / 365.0)
+                _flt_tomorrow = forward_rate_simple(0.0, _t_nn, zc) * 100.0
+
         npv_today = compute_irs_npv(
             notional, fixed_rate_pct, direction, t_maturity,
             t_next_payment, current_float_rate_pct, sector, zc,
-            fixed_freq, float_freq, sim_date=next_kr_business_day(base_date), df_fn=df_fn,
+            fixed_freq, float_freq, sim_date=_settle_today, df_fn=df_fn,
             pay_dates=pay_dates, accruals=accruals,
         )
         npv_tomorrow = compute_irs_npv(
             notional, fixed_rate_pct, direction, t_maturity,
-            t_next_payment, current_float_rate_pct, sector, zc,
-            fixed_freq, float_freq, sim_date=next_kr_business_day(tomorrow), df_fn=df_fn,
+            t_next_payment, _flt_tomorrow, sector, zc,
+            fixed_freq, float_freq, sim_date=_settle_tomorrow, df_fn=df_fn,
             pay_dates=pay_dates, accruals=accruals,
         )
-        return npv_tomorrow - npv_today
+        return (npv_tomorrow - npv_today) + _settled_cf
 
     DT = 1.0 / 365.0
     npv_today = compute_irs_npv(
@@ -1135,7 +1191,7 @@ def simulate_irs_path_fm(
 
     def _zc(factor: float) -> np.ndarray:
         return bootstrap_zero_curve(
-            [(t, r + float(np.interp(t, _sc_t, _sc_bp)) * factor * SHIFT)
+            [(t, r + _scalar_interp(t, _sc_t, _sc_bp) * factor * SHIFT)
              for t, r in par_anch]
         )
 
@@ -1168,7 +1224,7 @@ def simulate_irs_path_fm(
 
     _zc_full   = _zc(1.0)
     _zc_full1b = bootstrap_zero_curve(
-        [(t, r + float(np.interp(t, _sc_t, _sc_bp)) * SHIFT + SHIFT)
+        [(t, r + _scalar_interp(t, _sc_t, _sc_bp) * SHIFT + SHIFT)
          for t, r in par_anch]
     )
 
@@ -1303,7 +1359,7 @@ def simulate_irs_path_fm(
                 # BOK 계단식: t≤3M=100%, 3M<t<1Y=선형 소멸, t≥1Y=IRS ramp만
                 _bok_cum = _cum_bok_fm(day)
                 def _day_shock(t: float) -> float:
-                    _ramp = float(np.interp(t, _sc_t, _sc_bp)) * factor
+                    _ramp = _scalar_interp(t, _sc_t, _sc_bp) * factor
                     if t <= 0.25:
                         return _bok_cum
                     elif t < 1.0:
@@ -1320,7 +1376,7 @@ def simulate_irs_path_fm(
             else:
                 zc_s  = _zc(factor)
                 zc_s1 = bootstrap_zero_curve(
-                    [(t, r + float(np.interp(t, _sc_t, _sc_bp)) * factor * SHIFT + SHIFT)
+                    [(t, r + _scalar_interp(t, _sc_t, _sc_bp) * factor * SHIFT + SHIFT)
                      for t, r in par_anch]
                 )
 
